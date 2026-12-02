@@ -1,4 +1,4 @@
-import { notification } from '@/utils/notification'
+import { notification } from '@/plugins/notification'
 import { API_BASE_URL } from '../../constants'
 import { ApiError } from '../../request'
 

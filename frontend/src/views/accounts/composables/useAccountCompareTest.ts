@@ -5,7 +5,7 @@ import { useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { getAccountModels, streamAccountConnectionTests } from '@/api'
 import { ApiError } from '@/api/request'
-import { notification as ZNotification } from '@/utils/notification'
+import { notification as ZNotification } from '@/plugins/notification'
 import { errorMessage } from '@/utils/operation'
 import {
   CONNECTION_TEST_INPUT_MAX_LENGTH,
@@ -222,7 +222,7 @@ export function useAccountCompareTest(options: {
       return
     }
     if (event.type === 'error') {
-      failCard(card, run, connectionTestFailureText(event), {
+      failCard(card, run, connectionTestFailureText(event, card.account.provider), {
         error: event.error ?? null,
         upstreamStatus: event.upstreamStatus ?? null,
         upstreamBody: event.upstreamBody ?? null,

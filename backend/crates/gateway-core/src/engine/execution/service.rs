@@ -503,7 +503,7 @@ impl DefaultExecutionService {
                 if !authorization.account_scope.provider_kinds().contains(&provider) {
                     return Err(GatewayError::new(
                         GatewayErrorKind::PolicyDenied,
-                        "Nested provider is outside the frozen account scope.",
+                        "Model provider is outside the frozen account scope.",
                     ));
                 }
                 routing_context.required_provider = Some(provider);
@@ -1396,11 +1396,20 @@ impl DefaultExecutionService {
                 }
                 ClientAdmissionDecision::Rejected(reason) => {
                     admission.armed = false;
-                    if reason == ClientAdmissionRejection::RateLimited || policy.max_waiting == 0 {
-                        return Err(GatewayError::new(
-                            GatewayErrorKind::RateLimited,
-                            "Request exceeds client API key limits.",
-                        ));
+                    match reason {
+                        ClientAdmissionRejection::RateLimited => {
+                            return Err(GatewayError::new(
+                                GatewayErrorKind::KeyRateLimited,
+                                "The API key's request rate limit was reached.",
+                            ));
+                        }
+                        ClientAdmissionRejection::ConcurrencyLimited if policy.max_waiting == 0 => {
+                            return Err(GatewayError::new(
+                                GatewayErrorKind::KeyConcurrencyLimited,
+                                "The API key's concurrency limit was reached.",
+                            ));
+                        }
+                        ClientAdmissionRejection::ConcurrencyLimited => {}
                     }
                     if waiting.elapsed().is_zero()
                         && let Some(budget) = &self.budget
@@ -1538,11 +1547,8 @@ impl DefaultExecutionService {
     ) -> AccountProbeError {
         let (source, send_state, upstream_response) = match error {
             EngineError::Provider(provider_error) => {
-                let upstream_response = provider_error
-                    .client_visible_upstream_response()
-                    .map(AccountProbeUpstreamResponse::from_client_response);
+                let upstream_response = AccountProbeUpstreamResponse::from_provider(provider_error);
                 let has_upstream_facts = provider_error.send_state() != UpstreamSendState::NotSent
-                    || provider_error.upstream_status().is_some()
                     || provider_error.upstream_code().is_some()
                     || provider_error.client_visible_upstream_error().is_some()
                     || upstream_response.is_some();
@@ -1670,7 +1676,11 @@ impl ExecutionService for DefaultExecutionService {
                     )
                     .await?
                 else {
-                    for profile in client.snapshot.profiles_for_provider_scope(kind, scope) {
+                    for profile in
+                        client
+                            .snapshot
+                            .profiles_for_provider_scope(kind, scope, Some(protocol))
+                    {
                         if seen.insert(profile.model().clone()) {
                             result.push(PublicModelDescriptor::Adapted(profile));
                         }
@@ -1679,7 +1689,7 @@ impl ExecutionService for DefaultExecutionService {
                 };
                 let contributions: Vec<_> = client
                     .snapshot
-                    .contributed_models_for_scope(kind, scope)
+                    .contributed_models_for_scope(kind, scope, Some(protocol))
                     .collect();
                 let mut contributed_by_model = BTreeMap::new();
                 if !contributions.is_empty()
@@ -1903,10 +1913,7 @@ impl NestedModelExecutionPort for DefaultExecutionService {
             };
             Ok(models
                 .into_iter()
-                .map(|model| match model {
-                    PublicModelDescriptor::Native { model, .. } => model,
-                    PublicModelDescriptor::Adapted(profile) => profile.model().clone(),
-                })
+                .map(PublicModelDescriptor::into_model)
                 .collect())
         })
     }

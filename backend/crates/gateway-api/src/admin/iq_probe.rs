@@ -1,6 +1,6 @@
 //! 降智检测（fork 自有功能）的管理接口：读写设置、批量查询账号最近结果
 
-use crate::auth::SessionState;
+use crate::SessionState;
 
 use std::collections::HashSet;
 

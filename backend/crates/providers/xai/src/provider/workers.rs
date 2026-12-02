@@ -14,7 +14,7 @@ pub(super) const EXHAUSTED_QUOTA_FALLBACK_RECHECK_INTERVAL: Duration = Duration:
 pub(super) const EXHAUSTED_QUOTA_REFRESH_RETRY_INTERVAL: Duration = QUOTA_CATALOG_INTERVAL;
 pub(super) const CLI_RELEASE_WORKER_OWNER: &str = "xai-cli-release";
 
-pub(crate) fn worker_contributions(
+pub(crate) fn contributions(
     refresh: Arc<GrokCredentialRefreshService>,
     quota: Arc<GrokCredentialQuotaService>,
     catalog: Arc<GrokCredentialCatalogService>,
@@ -243,9 +243,10 @@ impl XaiQuotaCatalogTask {
 }
 
 pub(super) fn eligible_quota_worker_account(account: &ProviderAccount, now: SystemTime) -> bool {
-    account
-        .access_token_expires_at()
-        .is_some_and(|expires_at| expires_at > now)
+    account.authentication_kind() == crate::credential::XAI_AUTHENTICATION_KIND_OAUTH
+        && account
+            .access_token_expires_at()
+            .is_some_and(|expires_at| expires_at > now)
         && account
             .quota()
             .exhaustion_refresh_due(now, EXHAUSTED_QUOTA_FALLBACK_RECHECK_INTERVAL)

@@ -94,6 +94,7 @@ function connectionLogClass(tone: string) {
             </div>
             <ZSelect
               v-model="selectedModel"
+              filterable
               aria-label="测试模型"
               :options="modelOptions"
               :disabled="status === 'running' || loadingModels || refreshingModels"
@@ -140,7 +141,7 @@ function connectionLogClass(tone: string) {
               <component
                 :is="statusView.icon"
                 class="size-5"
-                :class="[statusView.iconClass, status === 'running' ? 'animate-pulse' : '']"
+                :class="[statusView.iconClass, status === 'running' && 'motion-safe:animate-pulse']"
               />
             </span>
             <div class="min-w-0">
@@ -195,7 +196,6 @@ function connectionLogClass(tone: string) {
           </p>
           <p
             class="mt-1.5 mb-0 truncate font-mono text-z-sm font-emphasis text-z-text"
-            :title="model || '-'"
           >
             {{ model || '-' }}
           </p>

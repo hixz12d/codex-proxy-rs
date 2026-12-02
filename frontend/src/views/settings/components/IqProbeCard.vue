@@ -8,7 +8,7 @@ import { computed, onMounted, ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getIqProbeSettings, updateIqProbeSettings } from '@/api/modules/iq-probe'
 import { ApiError } from '@/api/request'
-import { notification as ZNotification } from '@/utils/notification'
+import { notification as ZNotification } from '@/plugins/notification'
 import { generateRequestId } from '@/utils/operation'
 
 const props = defineProps<{ disabled: boolean }>()

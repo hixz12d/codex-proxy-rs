@@ -2,6 +2,25 @@
 
 use super::*;
 
+pub(super) async fn validate_platform_icons(
+    state: &impl crate::SessionState,
+    names: &[&str],
+) -> Result<(), AdminError> {
+    if names.iter().any(|name| !name.is_empty()) {
+        let catalog = state
+            .platform_icon_names()
+            .await
+            .map_err(|_| AdminError::service_unavailable())?;
+        if names
+            .iter()
+            .any(|&name| !name.is_empty() && !catalog.contains(name))
+        {
+            return Err(map_wire_error(WireValidationError::new("platformIcon")));
+        }
+    }
+    Ok(())
+}
+
 fn validate_account_notes(notes: Option<&str>) -> Result<(), WireValidationError> {
     if notes.is_some_and(|notes| {
         notes.chars().count() > 500
@@ -22,6 +41,8 @@ fn parse_provider(value: &str) -> Result<ProviderKind, WireValidationError> {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountImportSettingsRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_icon: Option<String>,
     pub name: Option<String>,
     pub notes: Option<String>,
     pub enabled: bool,
@@ -52,6 +73,7 @@ impl AccountImportSettingsRequest {
                 .name
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty()),
+            platform_icon: self.platform_icon,
             notes: self.notes,
             enabled: self.enabled,
             concurrency_limit: parse_concurrency_limit(self.concurrency_limit)?,
@@ -213,6 +235,7 @@ fn validate_authorization_flow(
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateAccountRequest {
+    pub platform_icon: Option<String>,
     pub connection: Option<AccountConnectionUpdateRequest>,
     pub outbound_proxy_id: Option<String>,
     pub account_id: String,
@@ -253,6 +276,7 @@ impl UpdateAccountRequest {
             outbound_proxy: super::wire::proxy_selection(self.outbound_proxy_id)?,
             account_id: self.account_id,
             name: self.name.map(|name| name.trim().to_owned()),
+            platform_icon: self.platform_icon,
             notes: self.notes,
             enabled: self.enabled,
             concurrency_limit: parse_concurrency_limit(self.concurrency_limit)?,
@@ -264,13 +288,13 @@ impl UpdateAccountRequest {
     }
 }
 
-/// 编辑 OpenAI 账号的连接设置；OAuth 仅接受传输方式
+/// 连接字段由 Provider 按账号类型校验，未提供的选项不注入凭据文档
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountConnectionUpdateRequest {
     pub protocol: Option<String>,
     pub base_url: Option<String>,
-    pub transport: String,
+    pub transport: Option<String>,
     pub api_key: Option<String>,
 }
 
@@ -286,7 +310,11 @@ impl AccountConnectionUpdateRequest {
         if let Some(base_url) = &self.base_url {
             require_text(base_url, 2048, "connection.baseUrl")?;
         }
-        if !matches!(self.transport.as_str(), "http" | "prefer_websocket") {
+        if self
+            .transport
+            .as_deref()
+            .is_some_and(|transport| !matches!(transport, "http" | "prefer_websocket"))
+        {
             return Err(WireValidationError::new("connection.transport"));
         }
         if self.api_key.as_ref().is_some_and(|key| {
@@ -300,8 +328,10 @@ impl AccountConnectionUpdateRequest {
     }
 
     fn into_document(self) -> ProviderDocument {
-        let mut material =
-            Map::from_iter([("transport".to_owned(), Value::String(self.transport))]);
+        let mut material = Map::new();
+        if let Some(transport) = self.transport {
+            material.insert("transport".to_owned(), Value::String(transport));
+        }
         if let Some(protocol) = self.protocol {
             material.insert("protocol".to_owned(), Value::String(protocol));
         }

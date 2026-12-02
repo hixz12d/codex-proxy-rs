@@ -22,8 +22,12 @@ fn reviewer_operation(model: &str, source: &str, subagent: &str, input: Value) -
 }
 
 fn settings(enabled: bool) -> SettingsValues {
-    SettingsValues::new(2, "smart", Default::default(), None, None)
-        .with_openai_oauth_guardian_review_model(enabled)
+    SettingsValues::new(2, "smart", Default::default(), None, None).with_openai_request_settings(
+        gateway_core::settings::OpenAiRequestSettings {
+            oauth_guardian_review_model: enabled,
+            ..Default::default()
+        },
+    )
 }
 
 fn selected_session(model: &str) -> ProviderSessionState {
@@ -208,8 +212,7 @@ async fn guardian_direct_model_respects_the_strict_parent_account() {
             .await
             .unwrap()
     );
-    let preferred =
-        strict.with_openai_account_affinity(gateway_core::account::AccountAffinity::Preferred);
+    let preferred = strict.with_account_affinity(gateway_core::account::AccountAffinity::Preferred);
     assert!(
         provider
             .allows_direct_model_scope(&reviewer, &key, &scope, preferred)
