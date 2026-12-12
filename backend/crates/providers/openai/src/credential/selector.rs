@@ -1808,7 +1808,9 @@ impl CodexCredentialSelector {
                 // 已迁移会话的客户端每轮仍会重发旧账号的加密内容，每次都按分界点剥离并续期分界点
                 let strip_bound_history_through = match (binding_key, &migration_tail) {
                     (_, Some(tail)) => Some(tail.clone()),
-                    (Some(key), None) if !diagnostic && affinity_mode == AccountAffinity::Strict => {
+                    (Some(key), None)
+                        if !diagnostic && affinity_mode == AccountAffinity::Strict =>
+                    {
                         let marker = self.load_bound_history_marker(key, account.id()).await?;
                         if let Some(marker) = marker.as_deref() {
                             self.store_bound_history_marker(key, account.id(), marker, session_ttl)

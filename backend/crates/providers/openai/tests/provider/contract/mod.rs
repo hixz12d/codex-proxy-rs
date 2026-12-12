@@ -13302,9 +13302,11 @@ async fn continuation_full_client_replay_selects_another_account() {
                     Some(ContinuationBinding::Pinned(pin.clone())),
                     CancellationToken::new(),
                 )
-                .with_continuation_attempt(ContinuationAttempt::RotateForClientReplay(
-                    ClientReplayTrigger::UpstreamCapacity,
-                ))
+                .with_continuation_attempt(
+                    ContinuationAttempt::RotateForClientReplay(
+                        ClientReplayTrigger::UpstreamCapacity,
+                    ),
+                )
             };
             // strict 会话不迁移绑定：随后的完整重放会把主账号加密内容带给替代账号，交回原容量失败
             let strict = Arc::clone(&provider)

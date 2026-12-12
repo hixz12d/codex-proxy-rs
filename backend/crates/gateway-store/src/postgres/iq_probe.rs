@@ -98,8 +98,7 @@ impl IqProbeStore for PgIqProbeStore {
         settings: &IqProbeSettings,
         expected_revision: u64,
     ) -> AdminStoreResult<u64> {
-        let expected =
-            i64::try_from(expected_revision).map_err(|_| invalid("invalid revision"))?;
+        let expected = i64::try_from(expected_revision).map_err(|_| invalid("invalid revision"))?;
         // 期望版本为 0 时只允许首次插入；否则只更新版本一致的行
         let next: Option<i64> = if expected == 0 {
             sqlx::query_scalar(

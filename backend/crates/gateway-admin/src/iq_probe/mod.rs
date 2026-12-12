@@ -152,9 +152,10 @@ fn map_store_error(error: AdminStoreError) -> AdminError {
     let (kind, message) = match error.kind() {
         AdminStoreErrorKind::StaleRevision
         | AdminStoreErrorKind::DuplicateName
-        | AdminStoreErrorKind::Conflict => {
-            (AdminErrorKind::Conflict, "降智检测设置已被修改，请刷新后重试")
-        }
+        | AdminStoreErrorKind::Conflict => (
+            AdminErrorKind::Conflict,
+            "降智检测设置已被修改，请刷新后重试",
+        ),
         AdminStoreErrorKind::Invalid | AdminStoreErrorKind::NotFound => {
             (AdminErrorKind::Invalid, "降智检测数据不合法")
         }
