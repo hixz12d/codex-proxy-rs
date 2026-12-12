@@ -1165,7 +1165,10 @@ impl AccountSelector {
                 .account
                 .status_projection(context.now, candidate.signals.cooldown)
                 .status;
-            if status != AccountStatus::Normal || !context.allows_shift(candidate) {
+            // 降智检测与其他固定账号探测一样不受排班约束，只复核账号状态
+            if status != AccountStatus::Normal
+                || (!context.eligibility.is_iq_probe() && !context.allows_shift(candidate))
+            {
                 return Some(AccountSchedulingBlocker::LocalAvailability);
             }
         }
