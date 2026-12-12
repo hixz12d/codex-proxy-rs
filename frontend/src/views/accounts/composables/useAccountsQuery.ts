@@ -1,6 +1,7 @@
 import type { TableSort } from '@codex-proxy/ui'
 import type { Account } from '@/api'
 
+import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { computed, onMounted, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
 import { usePagedQuery } from '@/composables/usePagedQuery'
@@ -46,6 +47,39 @@ export function useAccountsQuery() {
     pageSize: query.pageSize.value,
     total: query.total.value,
   }))
+
+  watch(() => Math.min(...query.items.value.flatMap(account =>
+    (account.quota.modelRateLimits ?? []).map(limit => Date.parse(limit.until)),
+  )), (until, _previous, onCleanup) => {
+    const delay = until - Date.now() + 100
+    if (!Number.isFinite(delay) || delay > 2_147_483_647)
+      return
+    // 到期回读同时校准状态、筛选和统计；不在前端推测账号是否已恢复
+    const timer = setTimeout(() => void query.execute({ background: true, silent: true }), Math.max(0, delay))
+    onCleanup(() => clearTimeout(timer))
+  })
+
+  const visibility = useDocumentVisibility()
+  let lastVisibleCheck = Date.now()
+  function refreshTimedAccounts() {
+    if (visibility.value !== 'visible' || query.loading.value)
+      return
+
+    // 给后台复查和一次重试留出时间，切回页面时也覆盖隐藏期间到期的窗口
+    const since = lastVisibleCheck - 10 * 60_000
+    const now = Date.now()
+    lastVisibleCheck = now
+    const shouldRefresh = query.items.value.some(account => account.scheduleDuty || account.quota.windows.some((window) => {
+      if (!window.resetAt || (!window.limitReached && (window.usedPercent ?? 0) <= 0))
+        return false
+      const reset = Date.parse(window.resetAt)
+      return reset > since && reset <= now
+    }))
+    if (shouldRefresh)
+      void query.execute({ background: true, silent: true })
+  }
+  useIntervalFn(refreshTimedAccounts, 60_000)
+  watch(visibility, refreshTimedAccounts)
 
   function handlePageChange(page: number) {
     void query.execute({ page })

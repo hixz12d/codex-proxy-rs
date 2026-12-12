@@ -33,6 +33,19 @@
       "testHelp": "預覽只測試目前規則",
       "testRule": "測試規則"
     },
+    "antigravityQueries": {
+      "description": "額度與模型目錄的更新方式",
+      "title": "帳號查詢",
+      "mode": "查詢模式",
+      "modeDescription": "帳號資訊更新策略",
+      "scheduled": "定時重新整理",
+      "manual": "零主動探測",
+      "help": {
+        "initial": "新增 OAuth 帳號時，兩種模式都會查詢一次額度與模型目錄",
+        "scheduled": "背景會視需要更新額度與模型目錄，也可手動重新整理",
+        "manual": "首次查詢後，僅在手動重新整理時更新額度與模型目錄"
+      }
+    },
     "clientProfile": {
       "userAgent": "用戶代理",
       "clientIdentitySource": "客戶端身份來源",
@@ -306,10 +319,9 @@
       "regenerate": "重新生成",
       "generate": "生成",
       "notGenerated": "未生成",
-      "enabledDescription": "管理員 API 訪問已啓用，完整 API密鑰僅在生成時回顯",
+      "enabledDescription": "完整密鑰僅在產生時可複製",
       "disabledDescription": "外部系統暫時無法通過 API密鑰調用管理接口",
-      "generatedNotice": "完整 API密鑰僅顯示一次，請立即保存",
-      "adminApiKeyUpdated": "管理員 API密鑰已更新",
+      "generatedNotice": "請複製並保存完整密鑰，關閉後無法再次複製",
       "generated": "管理員 API密鑰已生成",
       "adminApiKeyDeleted": "管理員 API密鑰已刪除"
     },

@@ -130,9 +130,8 @@ impl CodexCredentialQuotaService {
             let outcome = self
                 .store
                 .compare_and_swap_quota(QuotaObservation {
-                    quota_pause: Some(
-                        snapshot.pause_decision(account.quota_settings(), Some(merge_base)),
-                    ),
+                    merge_base: Some(merge_base),
+                    quota_pause: Some(snapshot.pause_decision(account.quota_settings())),
                     expected_connection: None,
                     plan_type,
                     account_id: account.id().clone(),
@@ -152,6 +151,19 @@ impl CodexCredentialQuotaService {
         }
         Ok(false)
     }
+}
+
+pub(crate) fn response_used_quota_credits(parsed: &ParsedRateLimits) -> bool {
+    // 只认本次响应的活动额度桶；其他桶触顶或仅有点数余额都不足以标记
+    let active = parsed
+        .active_limit
+        .as_ref()
+        .and_then(|key| parsed.limits.get(key));
+    active.is_some_and(|limit| limit.limit_reached == Some(true) && limit.allowed == Some(false))
+        && parsed
+            .credits
+            .as_ref()
+            .is_some_and(|credits| credits.has_credits || credits.unlimited)
 }
 
 pub(crate) fn observed_quota_window(

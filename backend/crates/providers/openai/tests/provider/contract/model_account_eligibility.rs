@@ -16,6 +16,82 @@ fn operation(model: &str) -> Operation {
 }
 
 #[tokio::test]
+async fn default_cyber_uses_the_selected_accounts_catalog_after_rotation() {
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryAccountStore::default());
+    for (id, programs) in [
+        ("acct_provider_contract", json!(["standard"])),
+        ("acct_scope_new", json!(["daybreak_blue"])),
+    ] {
+        create_account(&store, id).await;
+        seed_account_catalog(
+            &store,
+            id,
+            0,
+            json!({"models":[{
+                "slug":"gpt-5.4", "display_name":"target",
+                "available_access_programs":{"cyber":programs}
+            }]}),
+        )
+        .await;
+    }
+    store.set_scheduling(
+        "acct_provider_contract",
+        None,
+        AccountWeight::new(100).unwrap(),
+    );
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = provider_with_catalog_and_base_url(&store, server.uri()).await;
+    for (excluded, expected) in [
+        (BTreeSet::new(), "acct_provider_contract"),
+        (
+            BTreeSet::from([ProviderAccountId::new("acct_provider_contract").unwrap()]),
+            "acct_scope_new",
+        ),
+    ] {
+        let attempt = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_cyber_rotation").unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(excluded, None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let mut stream = provider
+            .clone()
+            .execute(planned_request("openai", operation("gpt-5.4")), attempt)
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().provider_account_id().as_str(), expected);
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        captured_request_body(&requests[0])["access_programs"],
+        json!({"cyber":"standard"})
+    );
+    assert!(
+        captured_request_body(&requests[1])
+            .get("access_programs")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn grok_models_never_acquire_chatgpt_oauth_accounts() {
     let oauth = MockServer::start().await;
     let store = Arc::new(MemoryAccountStore::default());
@@ -507,6 +583,9 @@ async fn selection_uses_the_last_catalog_for_the_same_account_identity() {
                 .expect(1)
                 .mount(&api)
                 .await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_mins(1)).await;
+            tokio::time::resume();
             catalog.refresh_catalogs().await.unwrap();
         }
         let mut stream = execute().await.unwrap();
@@ -705,6 +784,7 @@ async fn upstream_model_rejection_cools_only_that_model_across_requests_and_tran
             .err()
             .expect("model cooldown must survive the first request");
         assert_eq!(blocked.kind(), ProviderErrorKind::NoEligibleAccount);
+        assert!(blocked.retry_after().is_none());
         assert!(cooldowns.cooldowns.lock().unwrap().is_empty());
         server.reset().await;
         Mock::given(method("POST"))

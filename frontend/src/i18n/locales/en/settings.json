@@ -33,6 +33,19 @@
       "testHelp": "The preview tests this rule only",
       "testRule": "Test rule"
     },
+    "antigravityQueries": {
+      "description": "How account quotas and model catalogs are refreshed",
+      "title": "Account queries",
+      "mode": "Query mode",
+      "modeDescription": "Account information refresh policy",
+      "scheduled": "Scheduled refresh",
+      "manual": "No proactive queries",
+      "help": {
+        "initial": "Both modes fetch quotas and the model catalog when you add an OAuth account.",
+        "scheduled": "Quotas and the model catalog update in the background as needed. You can also refresh them manually.",
+        "manual": "After the initial check, quotas and the model catalog update only when you refresh them manually."
+      }
+    },
     "clientProfile": {
       "userAgent": "User agent",
       "clientIdentitySource": "Client identity source",
@@ -306,10 +319,9 @@
       "regenerate": "Regenerate",
       "generate": "Generate",
       "notGenerated": "Not generated",
-      "enabledDescription": "Admin API access is enabled, the full key is shown only when generated",
+      "enabledDescription": "The full key can only be copied when generated",
       "disabledDescription": "External systems cannot currently access the admin API with an API key",
-      "generatedNotice": "The full key is shown once, save it now",
-      "adminApiKeyUpdated": "Admin API key updated",
+      "generatedNotice": "Copy and save the full key before closing this dialog",
       "generated": "Admin API key generated",
       "adminApiKeyDeleted": "Admin API key deleted"
     },

@@ -15,7 +15,7 @@ use gateway_core::{
     operation::Operation,
     upstream::{UpstreamSendState, UpstreamTransport},
 };
-use gateway_protocol::genai::GENAI_PROTOCOL;
+use gateway_protocol::{chat_completions::CHAT_PROTOCOL, genai::GENAI_PROTOCOL};
 use std::{sync::Arc, time::Instant};
 
 enum Resource {
@@ -33,7 +33,7 @@ impl AntigravityProvider {
             Operation::Generate(_)
                 if matches!(
                     request.operation().protocol(),
-                    GENAI_PROTOCOL | gateway_protocol::chat_completions::CHAT_PROTOCOL
+                    GENAI_PROTOCOL | CHAT_PROTOCOL
                 ) => {}
             Operation::CountTokens(count)
                 if matches!(count.payload().protocol(), GENAI_PROTOCOL | "token-count") => {}
@@ -119,7 +119,14 @@ impl AntigravityProvider {
                     let (operation, translator) = super::count::prepare(operation, &terminal_context, native_api.then_some(model.as_str()))?;
                     (operation, None, translator)
                 } else {
-                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, affinity.as_ref().filter(|_| !native_api))?;
+                    let session = affinity.as_ref().filter(|_| !native_api);
+                    let replay = match (&selected.project, session) {
+                        (Project::Catalog(project), Some(session)) if operation.protocol() == CHAT_PROTOCOL && model.as_str().starts_with("gemini-") && !search => {
+                            Some(super::chat_replay::Replay::new(feedback.replay.clone(), session, &selected.account, project))
+                        }
+                        _ => None,
+                    };
+                    let (operation, translator) = super::chat::prepare(operation, &terminal_context, session, replay)?;
                     (operation, translator, None)
                 };
                 let headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
@@ -137,6 +144,7 @@ impl AntigravityProvider {
                 };
                 let body = operation.middleware_body().map_err(|_| unsent(Kind::InvalidRequest))?;
                 let translated_chat = translator.is_some();
+                let native_error = !translated_chat && count_translator.is_none();
                 let events = async_stream::try_stream! {
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
@@ -144,12 +152,12 @@ impl AntigravityProvider {
                     if deadline.is_elapsed() {
                         Err(unsent(Kind::Timeout))?;
                     }
-                    let probe_token = (terminal_context.account_eligibility() == AccountEligibilityPolicy::BypassForDiagnostic)
-                        .then(|| selected.material.token().to_owned());
+                    let error_token = selected.material.token().to_owned();
                     let record_failure = async |error| {
-                        let error = match &probe_token {
-                            Some(token) => crate::transport::connection_test_error(error, token),
-                            None => error,
+                        let error = match terminal_context.account_eligibility() {
+                            AccountEligibilityPolicy::BypassForDiagnostic => crate::transport::connection_test_error(error, &error_token),
+                            AccountEligibilityPolicy::Enforce => crate::transport::client_error(error, &error_token, native_error),
+                            _ => error,
                         };
                         feedback.record_failure(&selected.account, &model, records_account_feedback, error).await
                     };

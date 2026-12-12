@@ -130,13 +130,14 @@ async fn request_country_follows_the_selected_account_across_transports() {
         for api_key in [false, true] {
             let expected = if api_key { &input } else { &oauth_country };
             for websocket in [false, true] {
-                let sent = capture_downstream_with_country(
+                let sent = capture_downstream_with_settings(
                     body.clone(),
                     api_key,
                     websocket,
                     false,
                     location.cloned(),
                     policy.clone(),
+                    None,
                 )
                 .await;
                 assert_eq!(
@@ -320,7 +321,7 @@ async fn independent_endpoints_send_opaque_headers_without_client_identity() {
         let requests = server.received_requests().await.unwrap();
         let sent = requests.last().unwrap();
         assert_eq!(sent.url.path(), endpoint);
-        uuid::Uuid::parse_str(sent.headers["x-codex-installation-id"].to_str().unwrap()).unwrap();
+        assert!(!sent.headers.contains_key("x-codex-installation-id"));
         assert!(
             !sent
                 .headers
@@ -409,6 +410,154 @@ async fn websocket_messages_preserve_text_and_metadata_despite_unrecognized_json
     server.await.unwrap();
     assert!(completed);
     assert_eq!(&delivered[1..delivered.len() - 1], messages);
+}
+
+#[tokio::test]
+async fn none_effort_follows_the_selected_models_catalog_on_both_transports() {
+    for (levels, expected) in [
+        (&["high", "minimal", "low"][..], "low"),
+        (&["high", "medium"], "none"),
+        (&["low", "none"], "none"),
+        (&[], "none"),
+    ] {
+        let levels: Vec<_> = levels
+            .iter()
+            .map(|effort| json!({"effort": effort}))
+            .collect();
+        let catalog = json!({"models":[
+            {"slug":"client-alias","display_name":"alias","supported_reasoning_levels":[{"effort":"minimal"}]},
+            {"slug":"gpt-5.4","display_name":"target","supported_reasoning_levels":levels}
+        ]});
+        let body = json!({
+            "model":"client-alias", "reasoning":{"effort":"none","summary":"auto"},
+            "input":[
+                {"type":"configuration_update","reasoning":{"effort":"none","other":1}},
+                {"type":"configuration_update","reasoning":{"effort":"high"}},
+                {"type":"configuration_update","reasoning":{"effort":"none"}},
+                {"type":"configuration_update","reasoning":{"summary":"auto"}},
+                {"type":"future","reasoning":{"effort":"none"}}
+            ]
+        });
+        let mut expected_input = body["input"].clone();
+        for index in [0, 2] {
+            expected_input[index]["reasoning"]["effort"] = json!(expected);
+        }
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent = capture_downstream_with_settings(
+                    body.clone(),
+                    api_key,
+                    websocket,
+                    false,
+                    None,
+                    Default::default(),
+                    Some(catalog.clone()),
+                )
+                .await;
+                assert_eq!(sent["model"], "gpt-5.4");
+                assert_eq!(
+                    sent["reasoning"],
+                    json!({"effort":expected,"summary":"auto"})
+                );
+                assert_eq!(sent["input"], expected_input);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn default_cyber_follows_the_oauth_models_catalog_on_both_transports() {
+    for (programs, standard) in [
+        (None, false),
+        (Some(Value::Null), false),
+        (Some(json!({})), false),
+        (Some(json!({"cyber": null})), false),
+        (Some(json!({"cyber": []})), false),
+        (
+            Some(json!({"cyber": ["daybreak_blue", "daybreak_red"]})),
+            false,
+        ),
+        (Some(json!({"cyber": ["standard", "daybreak_blue"]})), true),
+    ] {
+        let mut model = json!({"slug":"gpt-5.4", "display_name":"target"});
+        if let Some(programs) = programs {
+            model["available_access_programs"] = programs;
+        }
+        let catalog = json!({"models":[
+            {"slug":"client-alias", "display_name":"alias",
+             "available_access_programs":{"cyber":["standard"]}},
+            model
+        ]});
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent = capture_downstream_with_settings(
+                    json!({"model":"client-alias", "input":"hello"}),
+                    api_key,
+                    websocket,
+                    false,
+                    None,
+                    Default::default(),
+                    Some(catalog.clone()),
+                )
+                .await;
+                assert_eq!(sent["model"], "gpt-5.4");
+                assert_eq!(
+                    sent.get("access_programs"),
+                    (standard && !api_key).then_some(&json!({"cyber":"standard"})),
+                    "api_key={api_key}, websocket={websocket}, catalog={catalog}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_cyber_programs_are_preserved_on_both_transports() {
+    let catalog = json!({"models":[{"slug":"gpt-5.4", "display_name":"target",
+        "available_access_programs":{"cyber":["standard"]}}]});
+    for programs in [
+        Value::Null,
+        json!({}),
+        json!({"cyber":"standard"}),
+        json!({"cyber":"daybreak_blue"}),
+        json!({"cyber":"daybreak_red"}),
+        json!({"cyber":"future", "other":{"enabled":true}}),
+    ] {
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent = capture_downstream_with_settings(
+                    json!({"model":"gpt-5.4", "input":"hello", "access_programs":programs}),
+                    api_key,
+                    websocket,
+                    false,
+                    None,
+                    Default::default(),
+                    Some(catalog.clone()),
+                )
+                .await;
+                assert_eq!(sent["access_programs"], programs);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prewarm_and_unknown_catalog_do_not_invent_cyber_programs() {
+    let catalog = json!({"models":[{"slug":"gpt-5.4", "display_name":"target",
+        "available_access_programs":{"cyber":["standard"]}}]});
+    for (generate, catalog) in [(false, Some(catalog)), (true, None)] {
+        let sent = capture_downstream_with_settings(
+            json!({"model":"gpt-5.4", "input":[], "generate":generate}),
+            false,
+            true,
+            false,
+            None,
+            Default::default(),
+            catalog,
+        )
+        .await;
+        assert!(sent.get("access_programs").is_none(), "generate={generate}");
+    }
 }
 
 #[tokio::test]

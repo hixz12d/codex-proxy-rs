@@ -334,7 +334,7 @@ async fn request_settings_reach_query_terminal_without_mutating_authenticated_ba
                 runtime["account_queue_timeout_seconds"] = serde_json::json!(30);
                 runtime["switch_account_on_queue_failure"] = serde_json::json!(false);
                 settings.runtime = serde_json::from_value(runtime).unwrap();
-                settings.fast_mode = FastMode::Disabled;
+                settings.fast_mode = Some(FastMode::Disabled);
             }),
             ..Default::default()
         }));
@@ -355,8 +355,12 @@ async fn request_settings_reach_query_terminal_without_mutating_authenticated_ba
             "model-a"
         );
         assert_ne!(
-            execution.client.policy().account_scope().fast_mode(),
-            FastMode::Disabled
+            execution
+                .client
+                .policy()
+                .account_scope()
+                .fast_mode_override(),
+            Some(FastMode::Disabled)
         );
     }
 }
@@ -440,6 +444,7 @@ async fn model_query_middleware_short_circuit_sets_json_content_type_without_cal
 async fn native_catalog_preserves_upstream_fields_except_alias_and_group_subagent_policy() {
     let original = serde_json::json!({
         "slug": "gpt-native", "display_name": "Official name", "priority": 47,
+        "input_modalities": ["text", "image", "audio"],
         "base_instructions": "Official instructions\nDo not replace.",
         "model_messages": {"token_budget": "upstream template", "future_section": [null, {"a": true}]},
         "service_tiers": [{"id": "priority", "name": "Fast", "description": "Official speed tier"}],

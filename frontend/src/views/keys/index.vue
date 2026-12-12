@@ -151,14 +151,14 @@ watch([showFormModal, showBatchEdit], ([editor, batch]) => {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 w-full flex-col overflow-hidden">
+  <div class="flex h-page min-h-min! w-full flex-none! flex-col">
     <ZPageHeader
       :title="t('navigation.apiKeys')"
       :description="t('keys.page.description')"
     />
 
     <ZCard
-      class="mt-5 flex h-[calc(100dvh-136px)] min-h-125 flex-col"
+      class="mt-5 flex min-h-125 flex-1 basis-0 flex-col"
     >
       <template #header>
         <ApiKeyFilters
@@ -257,7 +257,7 @@ watch([showFormModal, showBatchEdit], ([editor, batch]) => {
           <ZPagination
             v-bind="apiKeyPagination"
             :disabled="loading"
-            @current-change="handlePageChange"
+            @update:current-page="handlePageChange"
             @size-change="handlePageSizeChange"
           />
         </div>
@@ -281,7 +281,6 @@ watch([showFormModal, showBatchEdit], ([editor, batch]) => {
     <ApiKeyCreatedModal
       v-model="showCreatedKeyModal"
       :created-key="createdKey"
-      @copy="copyToClipboard"
       @import-client="importCreatedKey"
       @closed="clearCreatedKey"
     />

@@ -54,6 +54,7 @@ fn signal(in_flight: u32) -> AccountRuntimeSignals {
         recent_requests: 0,
         last_started_at: None,
         quota_reset_at: None,
+        daily_used_percent: None,
         quota_reset_windows: None,
         quota_remaining_rank: None,
         cooldown: None,
@@ -64,33 +65,42 @@ fn signal(in_flight: u32) -> AccountRuntimeSignals {
 
 #[tokio::test]
 async fn healthy_binding_reuses_complete_capacity_and_refreshes_selected_account() {
-    let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_first", "test-first");
-    create_account(&store, "acct_second", "test-second");
-    let leases = Arc::new(TestLeaseCoordinator::default());
-    let first = ProviderAccountId::new("acct_first").unwrap();
-    leases
-        .signals
-        .lock()
-        .unwrap()
-        .insert(ProviderAccountId::new("acct_second").unwrap(), signal(1));
-    let selector = selector(&store, leases.clone());
-    let attempt = attempt(BTreeSet::new());
-    let key = ProviderSessionAffinityKey::try_new("projection-capacity").unwrap();
-    drop(select(&selector, &attempt, &key, "gpt-5.4").await.unwrap());
+    for strategy in [
+        RotationStrategy::Smart,
+        RotationStrategy::QuotaResetPriority,
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        let first = ProviderAccountId::new("acct_first").unwrap();
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(ProviderAccountId::new("acct_second").unwrap(), signal(1));
+        let selector = selector(&store, leases.clone());
+        let attempt = attempt_with_rotation(strategy);
+        let key = ProviderSessionAffinityKey::try_new("projection-capacity").unwrap();
+        drop(select(&selector, &attempt, &key, "gpt-5.4").await.unwrap());
 
-    store.fail_provider_listing();
-    leases
-        .signals
-        .lock()
-        .unwrap()
-        .insert(first.clone(), signal(1));
-    let selected = select(&selector, &attempt, &key, "gpt-5.4").await.unwrap();
-    let capacity = selected.capacity_snapshot().unwrap();
-    assert_eq!(selected.account_id(), &first);
-    assert_eq!((capacity.used_slots(), capacity.total_slots()), (3, 4));
-    assert_eq!(store.provider_list_reads(), 1);
-    assert_eq!(store.account_reads(), 1);
+        store.fail_provider_listing();
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(first.clone(), signal(1));
+        let selected = select(&selector, &attempt, &key, "gpt-5.4").await.unwrap();
+        let capacity = selected.capacity_snapshot().unwrap();
+        assert_eq!(selected.account_id(), &first);
+        assert_eq!((capacity.used_slots(), capacity.total_slots()), (3, 4));
+        assert_eq!(store.provider_list_reads(), 1);
+        assert_eq!(store.account_reads(), 1);
+        assert_eq!(
+            store.planned_reset_reads.load(Ordering::SeqCst),
+            usize::from(strategy == RotationStrategy::QuotaResetPriority)
+        );
+    }
 }
 
 #[tokio::test]
@@ -141,8 +151,8 @@ async fn changed_owner_and_lease_contention_refresh_the_complete_pool() {
 }
 
 #[tokio::test]
-async fn projection_is_isolated_by_client_scope_model_and_account_policy() {
-    for changed in ["client", "scope", "model", "concurrency"] {
+async fn projection_is_isolated_by_client_scope_model_protocol_and_account_policy() {
+    for changed in ["client", "scope", "model", "protocol", "concurrency"] {
         let store = Arc::new(MemoryAccountStore::default());
         create_account(&store, "acct_first", "test-first");
         create_account(&store, "acct_second", "test-second");
@@ -173,18 +183,24 @@ async fn projection_is_isolated_by_client_scope_model_and_account_policy() {
             scope,
             policy,
         );
-        let error = select(
-            &selector,
-            &attempt,
-            &key,
-            if changed == "model" {
-                "gpt-5.5"
-            } else {
-                "gpt-5.4"
-            },
-        )
-        .await
-        .unwrap_err();
+        let error = selector
+            .select(&SelectCodexCredential {
+                protocol: if changed == "protocol" {
+                    gateway_protocol::chat_completions::CHAT_PROTOCOL
+                } else {
+                    gateway_protocol::openai::OPENAI_PROTOCOL
+                },
+                upstream_model: if changed == "model" {
+                    "gpt-5.5"
+                } else {
+                    "gpt-5.4"
+                },
+                request_url: &Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap(),
+                attempt: &attempt,
+                session_affinity_key: Some(&key),
+            })
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, CredentialSelectionError::Store(_)),
             "{changed}: {error:?}"

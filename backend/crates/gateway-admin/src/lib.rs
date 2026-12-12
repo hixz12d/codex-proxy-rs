@@ -29,6 +29,7 @@ pub use use_case::peer_link::{PeerLinkError, PeerLinkService};
 
 pub use use_case::{
     account_groups::AccountGroupService,
+    account_schedules::AccountScheduleService,
     accounts::AccountsService,
     auth::AuthService,
     backup::BackupService,
@@ -212,6 +213,7 @@ pub struct AdminServices {
     peer_link: Arc<dyn PeerLinkService>,
     accounts: Arc<dyn AccountsService>,
     account_groups: Arc<dyn AccountGroupService>,
+    account_schedules: Arc<AccountScheduleService>,
     client_keys: Arc<dyn ClientKeyService>,
     client_distribution: Arc<dyn ClientDistributionService>,
     observability: Arc<dyn ObservabilityService>,
@@ -274,6 +276,11 @@ impl AdminServices {
     #[must_use]
     pub fn accounts(&self) -> &dyn AccountsService {
         self.accounts.as_ref()
+    }
+
+    #[must_use]
+    pub fn account_schedules(&self) -> &AccountScheduleService {
+        self.account_schedules.as_ref()
     }
 
     #[must_use]

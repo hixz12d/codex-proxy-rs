@@ -57,15 +57,15 @@ use uuid::Uuid;
 
 use crate::billing::normalize_service_tier;
 use crate::credential::{
-    CodexAccountFailure, CodexCredentialCatalogError, CodexCredentialCatalogService,
-    CodexCredentialLease, CodexCredentialQuotaService, CodexCredentialRefreshOutcome,
-    CodexCredentialRefreshService, CodexCredentialRepository, CodexCredentialSelector,
-    CodexCyberPolicyScope, CodexQuotaRefreshPolicy, CodexSessionAffinity, CredentialSelectionError,
-    RuntimeCodexCookie, SelectCodexCredential, SelectCodexProviderEndpointCredential,
-    derive_cache_preference, derive_codex_cyber_policy_session_key,
-    derive_codex_endpoint_session_affinity, derive_codex_session_affinity,
-    derive_codex_transport_key, derive_endpoint_affinity_with_headers,
-    derive_live_session_affinity, derive_previous_response_id_hash, derive_turn_alias,
+    CodexAccountFailure, CodexCredentialCatalogService, CodexCredentialLease,
+    CodexCredentialQuotaService, CodexCredentialRefreshOutcome, CodexCredentialRefreshService,
+    CodexCredentialRepository, CodexCredentialSelector, CodexCyberPolicyScope,
+    CodexQuotaRefreshPolicy, CodexSessionAffinity, CredentialSelectionError, RuntimeCodexCookie,
+    SelectCodexCredential, SelectCodexProviderEndpointCredential, derive_cache_preference,
+    derive_codex_cyber_policy_session_key, derive_codex_endpoint_session_affinity,
+    derive_codex_session_affinity, derive_codex_transport_key,
+    derive_endpoint_affinity_with_headers, derive_live_session_affinity,
+    derive_previous_response_id_hash, derive_turn_alias,
 };
 use crate::profile::{APPCAST_POLL_INTERVAL, CodexDesktopReleaseService, CodexWireProfileState};
 use crate::request_identity::{account_session_with_headers, turn_id_with_headers};
@@ -603,7 +603,7 @@ impl Provider for CodexProvider {
                 ..Default::default()
             };
         };
-        let Ok(encoded) = encode_generate_payload(request, "observability") else {
+        let Ok(encoded) = encode_generate_payload(request, "observability", || false) else {
             return ProviderRequestObservation::default();
         };
         let previous_reasoning_effort_override = request
@@ -744,7 +744,7 @@ impl Provider for CodexProvider {
         }
         // 跨协议转换必须在选号后执行；选号前只按各自协议读取明确会话身份
         let upstream = (generate.protocol_payload().protocol() == OPENAI_PROTOCOL)
-            .then(|| encode_generate_payload(generate, upstream_model.as_str()))
+            .then(|| encode_generate_payload(generate, upstream_model.as_str(), || false))
             .transpose()
             .map_err(map_request_error)?;
         // 固定调度约束：Guardian 分类先于选号，不能随原生/适配器发送路径改变
@@ -795,11 +795,6 @@ impl Provider for CodexProvider {
                     requires_websocket,
                 )
             });
-        let messages_affinity = crate::credential::derive_messages_session_affinity(
-            generate.protocol_payload(),
-            &[],
-            context.client_api_key_ref(),
-        );
         if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
                 || context.account_selection_policy().account_affinity() == AccountAffinity::Strict
@@ -816,11 +811,28 @@ impl Provider for CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
-        // Messages 身份与内容亲和仅交给选号器，不建立 OpenAI 轮次或原生续接关联
+        let payload = generate.protocol_payload();
+        // Chat 转换保留入站会话头，正文中的 Responses 专用字段不会进入转换结果
+        let protocol_affinity = if !adapted
+            && payload.protocol() == gateway_protocol::chat_completions::CHAT_PROTOCOL
+        {
+            crate::credential::session_affinity_with_headers(
+                &Map::new(),
+                payload.context(),
+                &[],
+                context.client_api_key_ref(),
+            )
+        } else {
+            crate::credential::derive_messages_session_affinity(
+                payload,
+                &[],
+                context.client_api_key_ref(),
+            )
+        };
         let account_affinity = selection_session_affinity
             .as_ref()
             .or(cache_preference.as_ref())
-            .or(messages_affinity.as_ref());
+            .or(protocol_affinity.as_ref());
         let selection_started_at = Instant::now();
         let selection = async {
             self.selector
@@ -906,7 +918,6 @@ impl Provider for CodexProvider {
             .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let account_id = lease.account_id().clone();
         // 账号确定后再判断强制档位，避免借用其他账号的同名模型；attempt 可以继续改写正文
-        let payload = generate.protocol_payload();
         let mut operation = Operation::Generate(generate.clone());
         if payload.protocol() == OPENAI_PROTOCOL
             && !(adapter.is_none()
@@ -917,12 +928,9 @@ impl Provider for CodexProvider {
                 && codex_guardian_role(payload.body(), payload.context())
                     == Some(CodexGuardianRole::Housekeeper))
             && let Some(tier) = fast_policy_tier(
-                context.fast_mode(),
+                context.fast_mode_for_account(lease.account_id(), upstream_model.as_str()),
                 payload.body().get("service_tier").and_then(Value::as_str),
-                |tier| {
-                    self.catalog
-                        .account_advertises_tier(lease.account(), upstream_model, tier)
-                },
+                |tier| lease.advertises_tier(upstream_model, tier),
             )
         {
             let invalid = || {
@@ -1019,8 +1027,10 @@ impl CodexProvider {
             "provider_input",
             None,
         );
-        let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
-            .map_err(map_request_error)?;
+        let mut upstream = encode_generate_payload(&generate, upstream_model.as_str(), || {
+            lease.should_replace_none_with_low(&upstream_model)
+        })
+        .map_err(map_request_error)?;
         upstream.client_account_follow_only = crate::request_identity::follows_session_with_headers(
             generate.protocol_payload().body(),
             generate.protocol_payload().context(),
@@ -1034,6 +1044,7 @@ impl CodexProvider {
         let processed = self.prepare_generate_request(&generate, upstream, &context);
         let native_scope = processed.checked_native_continuation_scope(&context, direct_model)?;
         let mut upstream_request = processed.upstream;
+        upstream_request.client_api_key_id = Some(context.client_api_key_ref().as_str().to_owned());
         let session_transport_key =
             derive_codex_transport_key(&upstream_request, context.client_api_key_ref());
         let previous_session = processed.previous_session;
@@ -1148,9 +1159,8 @@ impl CodexProvider {
             .is_enabled()
             .then(|| crate::transport::diagnostics::evidence::request_state(&upstream_request));
         let codex_oauth = oauth_identity.is_some();
-        let guardian_role = codex_oauth
-            .then(|| upstream_request.oauth_guardian_role(&middleware_headers))
-            .flatten();
+        let effective_guardian = upstream_request.effective_guardian_role(&middleware_headers);
+        let guardian_role = effective_guardian.filter(|_| codex_oauth);
         let guardian_parent = (!state_owner_cross_account
             && matches!(
                 guardian_role,
@@ -1174,7 +1184,12 @@ impl CodexProvider {
             lease.account_id(),
             lease.installation_id(),
         );
-        scope_request_to_account(&mut upstream_request, &installation_id, account_scope);
+        scope_request_to_account(
+            &mut upstream_request,
+            &installation_id,
+            account_scope,
+            effective_guardian,
+        );
         self.isolate_foreign_turn_state(&mut upstream_request, &lease, &installation_id, &context)
             .await;
         // 会话从其他账号迁入：旧账号的加密推理不能发给新账号，按分界点剥离后只保留明文历史
@@ -1231,6 +1246,16 @@ impl CodexProvider {
             .request_location()
             .or(context.request_location());
         if codex_oauth {
+            // 对齐官方客户端未开启 Daybreak 的正式轮次；预热和显式选档保持原样
+            if upstream_request.generate()
+                && !upstream_request.body().contains_key("access_programs")
+                && lease.advertises_standard_cyber(&upstream_model)
+            {
+                upstream_request.body_mut().insert(
+                    "access_programs".to_owned(),
+                    serde_json::json!({"cyber": "standard"}),
+                );
+            }
             if matches!(
                 guardian_role,
                 Some(CodexGuardianRole::Reviewer | CodexGuardianRole::Classifier)

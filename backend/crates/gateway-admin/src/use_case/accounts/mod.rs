@@ -2,6 +2,7 @@
 
 mod reset_credit_automation;
 
+use crate::ports::provider::AccountFactsChange;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -199,6 +200,7 @@ pub(crate) struct DefaultAccountsService {
     settings: Arc<dyn crate::ports::store::SettingsStore>,
     timezone: gateway_core::time::DeploymentTimeZone,
     providers: ProviderAdminRegistry,
+    published: gateway_core::runtime::RuntimeSnapshotHandle,
     snapshot: Arc<dyn SnapshotControl>,
     probe: Arc<dyn AccountProbe>,
     upstream_info: Option<Arc<dyn crate::ports::peer::PeerUpstreamService>>,
@@ -218,6 +220,7 @@ impl DefaultAccountsService {
         settings: Arc<dyn crate::ports::store::SettingsStore>,
         timezone: gateway_core::time::DeploymentTimeZone,
         providers: ProviderAdminRegistry,
+        published: gateway_core::runtime::RuntimeSnapshotHandle,
         snapshot: Arc<dyn SnapshotControl>,
         probe: Arc<dyn AccountProbe>,
         upstream_info: Option<Arc<dyn crate::ports::peer::PeerUpstreamService>>,
@@ -228,6 +231,7 @@ impl DefaultAccountsService {
             settings,
             timezone,
             providers,
+            published,
             snapshot,
             probe,
             upstream_info,
@@ -515,6 +519,17 @@ impl DefaultAccountsService {
             lookback,
         );
         Ok(AccountDirectoryItem {
+            schedule_duty: self
+                .published
+                .snapshot_for_diagnostics()
+                .and_then(|snapshot| {
+                    snapshot.account_schedule_duty(
+                        account_id,
+                        std::time::SystemTime::now(),
+                        quota.daily_used_percent,
+                    )
+                }),
+            model_cooldowns: stored.model_cooldowns,
             platform_icon: stored.platform_icon,
             protection_rules: stored.protection_rules,
             capacity: super::peer_link::upstream::account_capacity(
@@ -626,6 +641,7 @@ impl AccountsService for DefaultAccountsService {
         self.attach_quota_local_usage(&page.items, &mut quotas)
             .await?;
         let mut api_key_usage = self.load_api_key_usage(&page.items, &quotas).await?;
+        let published = self.published.snapshot_for_diagnostics();
         let items = page
             .items
             .into_iter()
@@ -650,6 +666,10 @@ impl AccountsService for DefaultAccountsService {
                     lookback,
                 );
                 Ok(AccountDirectoryItem {
+                    schedule_duty: published.as_ref().and_then(|snapshot| {
+                        snapshot.account_schedule_duty(&id, now.into(), quota.daily_used_percent)
+                    }),
+                    model_cooldowns: item.model_cooldowns,
                     platform_icon: item.platform_icon,
                     protection_rules: item.protection_rules,
                     capacity: crate::model::accounts::AccountCapacity {
@@ -692,30 +712,40 @@ impl AccountsService for DefaultAccountsService {
         if account_ids.is_empty() || account_ids.len() > 200 {
             return Err(AdminError::invalid("账号导出数量必须在 1 到 200 之间"));
         }
-        let exported_ids = account_ids.clone();
+        if account_ids.iter().collect::<BTreeSet<_>>().len() != account_ids.len() {
+            return Err(AdminError::invalid("账号导出列表包含重复 ID"));
+        }
+        let mut scopes = self
+            .accounts
+            .credential_export_scopes(&account_ids)
+            .await
+            .map_err(|error| map_store_error(error, "provider account export"))?;
         let mut grouped = BTreeMap::new();
         // 混选时先检查每个账号的导出能力，再读取任何一组明文凭据
-        for id in account_ids {
-            let (item, provider) = self.provider_for_account(&id).await?;
+        for id in &account_ids {
+            let scope = scopes
+                .remove(id.as_str())
+                .ok_or_else(|| AdminError::not_found("服务商账号不存在"))?;
+            let provider = self
+                .providers
+                .require(&scope.provider_kind)
+                .map_err(|error| map_provider_error(error, "provider account"))?;
             if !provider
-                .account_capabilities(&id, &item.account.authentication_kind)
+                .account_capabilities(id, &scope.authentication_kind)
                 .credential_export
             {
                 return Err(AdminError::invalid("所选账号不支持导出"));
             }
-            let (_, ids) = grouped
-                .entry(item.account.provider_kind)
+            let (_, accounts) = grouped
+                .entry(scope.provider_kind)
                 .or_insert_with(|| (provider, Vec::new()));
-            if ids.contains(&id) {
-                return Err(AdminError::invalid("账号导出列表包含重复 ID"));
-            }
-            ids.push(id);
+            accounts.push((id.clone(), scope.authentication_kind));
         }
         let mut documents = Vec::with_capacity(grouped.len());
-        for (provider_kind, (provider, ids)) in grouped {
+        for (provider_kind, (provider, accounts)) in grouped {
             let credentials = self
                 .accounts
-                .load_credentials_for_export(&provider_kind, &ids)
+                .load_credentials_for_export(&provider_kind, &accounts)
                 .await
                 .map_err(|error| map_store_error(error, "provider account export"))?;
             documents.push(
@@ -726,7 +756,7 @@ impl AccountsService for DefaultAccountsService {
             );
         }
         self.accounts
-            .record_credential_export(&exported_ids, context)
+            .record_credential_export(&account_ids, context)
             .await
             .map_err(|error| map_store_error(error, "provider account export audit"))?;
         Ok(AccountExportBundle {
@@ -759,7 +789,7 @@ impl AccountsService for DefaultAccountsService {
         super::notify_account_facts_changed(
             self.upstream_info.as_deref(),
             provider.as_ref(),
-            std::slice::from_ref(&result.account_id),
+            AccountFactsChange::updated(std::slice::from_ref(&result.account_id)),
         )
         .await;
         publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
@@ -807,7 +837,7 @@ impl AccountsService for DefaultAccountsService {
         super::notify_account_facts_changed(
             self.upstream_info.as_deref(),
             provider.as_ref(),
-            std::slice::from_ref(&account_id),
+            AccountFactsChange::updated(std::slice::from_ref(&account_id)),
         )
         .await;
         publish_committed(self.snapshot.as_ref(), config_revision).await?;
@@ -843,7 +873,7 @@ impl AccountsService for DefaultAccountsService {
         super::notify_account_facts_changed(
             self.upstream_info.as_deref(),
             provider.as_ref(),
-            std::slice::from_ref(&account_id),
+            AccountFactsChange::updated(std::slice::from_ref(&account_id)),
         )
         .await;
         publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
@@ -961,7 +991,7 @@ impl AccountsService for DefaultAccountsService {
             super::notify_account_facts_changed(
                 self.upstream_info.as_deref(),
                 provider.as_ref(),
-                provider_ids,
+                AccountFactsChange::updated(provider_ids),
             )
             .await;
         }
@@ -974,7 +1004,7 @@ impl AccountsService for DefaultAccountsService {
                 self.upstream_info.as_ref(),
                 &provider,
                 &self.accounts,
-                &exhausted,
+                AccountFactsChange::updated(&exhausted),
                 context.request_id.as_str(),
             );
         }
@@ -1247,24 +1277,46 @@ impl AccountsService for DefaultAccountsService {
     ) -> Result<ProviderResetCreditResult, AdminError> {
         let lock = self.reset_credit_lock(&command.account_id).await;
         let _guard = lock.lock().await;
-        if self
+        let automation = self
             .accounts
             .reset_credit_automation(command.account_id.as_str())
             .await
-            .map_err(|e| map_store_error(e, "reset-credit automation"))?
-            .is_some_and(|record| {
-                record
-                    .state
-                    .pending
-                    .is_some_and(|pending| pending.credit.expires_at > Utc::now())
-            })
-        {
+            .map_err(|e| map_store_error(e, "reset-credit automation"))?;
+        if automation.as_ref().is_some_and(|record| {
+            record
+                .state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.credit.expires_at > Utc::now())
+        }) {
             return Err(AdminError::new(
                 crate::model::AdminErrorKind::Conflict,
                 "自动重置结果待确认，请稍后刷新",
             ));
         }
-        self.consume_reset_credit_upstream(context, command).await
+        let account_id = command.account_id.clone();
+        let requested_credit = command.credit_id.clone();
+        let result = self.consume_reset_credit_upstream(context, command).await?;
+        // 停用会保留用卡计划，仍需移除已确认消费的卡片
+        if matches!(result.code.as_str(), "reset" | "already_redeemed")
+            && let Err(error) = self
+                .forget_redeemed_credit(
+                    &account_id,
+                    result
+                        .credit
+                        .as_ref()
+                        .map(|credit| credit.id.as_str())
+                        .or(requested_credit.as_deref()),
+                )
+                .await
+        {
+            tracing::warn!(
+                account_id = account_id.as_str(),
+                error_kind = error.kind().as_str(),
+                "更新已使用的重置卡计划失败"
+            );
+        }
+        Ok(result)
     }
 
     async fn models(

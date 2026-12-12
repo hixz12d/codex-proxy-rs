@@ -3,6 +3,228 @@
 use super::*;
 
 #[tokio::test]
+async fn credential_export_checks_selected_scopes_and_audits_every_existing_account() {
+    use gateway_admin::ports::store::AdminStoreErrorKind;
+
+    let Some(db) = TestDatabase::create("account_export").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(db.pool.clone());
+    let store = admin_account_store(&db.pool);
+    let provider = ProviderKind::new("openai").unwrap();
+    let ids = ["acct_b", "acct_a"].map(|id| ProviderAccountId::new(id).unwrap());
+    for id in &ids {
+        repository
+            .insert_provider_account(account(id.as_str(), id.as_str()))
+            .await
+            .unwrap();
+    }
+    let scopes = store.credential_export_scopes(&ids).await.unwrap();
+    let selected = ids.clone().map(|id| {
+        let scope = &scopes[id.as_str()];
+        assert_eq!(scope.provider_kind, provider);
+        (id, scope.authentication_kind.clone())
+    });
+    let inputs = store
+        .load_credentials_for_export(&provider, &selected)
+        .await
+        .unwrap();
+    assert_eq!(
+        inputs
+            .iter()
+            .map(|input| input.account.id.as_str())
+            .collect::<Vec<_>>(),
+        ["acct_b", "acct_a"]
+    );
+
+    let mut stale = selected.clone();
+    stale[0].1 = "api_key".to_string();
+    assert_eq!(
+        store
+            .load_credentials_for_export(&provider, &stale)
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::NotFound
+    );
+    assert_eq!(
+        store
+            .load_credentials_for_export(&ProviderKind::new("other").unwrap(), &selected)
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::NotFound
+    );
+
+    let context = MutationContext {
+        actor: MutationActor::System,
+        request_id: "audit_batch_export".into(),
+    };
+    store
+        .record_credential_export(&ids, &context)
+        .await
+        .unwrap();
+    let rows: Vec<(String,i64)> = sqlx::query_as("select entity_ref, config_revision from admin_audit_events where admin_request_id=$1 and action='export_credentials' order by entity_ref")
+        .bind(&context.request_id).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(rows, [("acct_a".into(), 1), ("acct_b".into(), 1)]);
+
+    // Provider 准备好导出文档后账号被删，整批审计失败
+    sqlx::query("delete from provider_accounts where id=$1")
+        .bind(ids[0].as_str())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let context = MutationContext {
+        request_id: "audit_deleted_export".into(),
+        ..context
+    };
+    assert_eq!(
+        store
+            .record_credential_export(&ids, &context)
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::NotFound
+    );
+    assert_eq!(audit_count(&db.pool, &context.request_id).await, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn quota_deadline_agrees_across_account_filters_summary_and_detail() {
+    let Some(database) = TestDatabase::create("quota_deadline").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let store = admin_account_store(&database.pool);
+    let now = SystemTime::now();
+    let observed = now - Duration::from_secs(300);
+    let id = "acct_quota_window";
+    repository
+        .insert_provider_account(account(id, id))
+        .await
+        .unwrap();
+    for (deadline, status) in [
+        (now + Duration::from_secs(60), AccountStatus::QuotaExhausted),
+        (now, AccountStatus::Normal),
+    ] {
+        repository
+            .apply_quota_access(QuotaAccessChange {
+                account_id: ProviderAccountId::new(id).unwrap(),
+                expected_revision: CredentialRevision::new(1).unwrap(),
+                state: QuotaState::exhausted(QuotaEvidence::UsageLimitReached, observed, None)
+                    .with_exhaustion_deadline(Some(deadline)),
+            })
+            .await
+            .unwrap();
+        let page = store
+            .list_accounts(
+                AccountListQuery {
+                    page: 1,
+                    page_size: PageSize::new(20).unwrap(),
+                    provider_kind: None,
+                    group_filter: None,
+                    search: None,
+                    status: Some(status),
+                    sort: None,
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(
+            page.summary.normal,
+            u64::from(status == AccountStatus::Normal)
+        );
+        assert_eq!(
+            page.summary.quota_exhausted,
+            u64::from(status == AccountStatus::QuotaExhausted)
+        );
+        assert_eq!(page.items[0].projection.status, status);
+        let detail = store
+            .load_account(id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.projection.status, status);
+        assert!(detail.account.quota.is_exhausted());
+        assert!(detail.account.quota.reset_at().is_none());
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn model_cooldown_status_filter_and_details_share_revision_and_expiry_rules() {
+    use gateway_core::provider_ports::{ProviderCooldownScope, ProviderScopedCooldown};
+    let Some(database) = TestDatabase::create("account_model_cooldown").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let ids = ["acct_active", "acct_stale", "acct_expired", "acct_disabled"];
+    for id in ids {
+        let mut record = account(id, id);
+        record.enabled = id != "acct_disabled";
+        repository.insert_provider_account(record).await.unwrap();
+    }
+    let mut runtime = AccountRuntimeSnapshot::default();
+    for id in ids {
+        let stored = repository.load_provider_account(id).await.unwrap().unwrap();
+        let revision = stored.summary.credential_revision.get();
+        let revision = if id == "acct_stale" {
+            revision + 1
+        } else {
+            revision
+        };
+        let until = Utc::now() + TimeDelta::seconds(if id == "acct_expired" { -1 } else { 60 });
+        runtime.model_cooldowns.insert(
+            id.into(),
+            vec![ProviderScopedCooldown::new(
+                ProviderAccountId::new(id).unwrap(),
+                gateway_core::account::CredentialRevision::new(revision).unwrap(),
+                ProviderCooldownScope::upstream_model(
+                    gateway_core::routing::UpstreamModelId::new("gpt-5.4").unwrap(),
+                ),
+                until.into(),
+            )],
+        );
+    }
+    let store = admin_account_store(&database.pool);
+    let page = store
+        .list_accounts(
+            AccountListQuery {
+                page: 1,
+                page_size: PageSize::new(20).unwrap(),
+                provider_kind: None,
+                group_filter: None,
+                search: None,
+                status: Some(AccountStatus::RateLimited),
+                sort: None,
+            },
+            runtime.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.summary.rate_limited, 1);
+    assert_eq!(page.summary.normal, 2);
+    assert_eq!(page.summary.disabled, 1);
+    let item = &page.items[0];
+    assert_eq!(item.account.id, "acct_active");
+    assert_eq!(item.projection.status, AccountStatus::RateLimited);
+    assert!(item.projection.cooldown.is_none());
+    assert_eq!(item.model_cooldowns.len(), 1);
+    let detail = store
+        .load_account("acct_active", runtime)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.projection, item.projection);
+    assert_eq!(detail.model_cooldowns, item.model_cooldowns);
+    database.close().await;
+}
+
+#[tokio::test]
 async fn import_name_only_overrides_a_single_account_and_keeps_batch_names() {
     use gateway_admin::model::accounts::AccountImportSettings;
 
@@ -410,6 +632,29 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
         .insert_provider_account(other_provider)
         .await
         .unwrap();
+    let group_primary = AccountGroupId::new(format!("grp_{}", "a".repeat(32))).unwrap();
+    let group_secondary = AccountGroupId::new(format!("grp_{}", "b".repeat(32))).unwrap();
+    sqlx::query(
+        "insert into account_groups (id, name, color, enabled, created_at, updated_at)
+         values ($1, 'Primary plugin group', '#2563EBFF', true, now(), now()),
+                ($2, 'Secondary plugin group', '#16A34AFF', false, now(), now())",
+    )
+    .bind(group_primary.as_str())
+    .bind(group_secondary.as_str())
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into account_group_accounts (account_group_id, provider_account_id, created_at)
+         values ($1, 'acct_plugin_a', now()),
+                ($2, 'acct_plugin_a', now()),
+                ($2, 'acct_plugin_b', now())",
+    )
+    .bind(group_primary.as_str())
+    .bind(group_secondary.as_str())
+    .execute(&database.pool)
+    .await
+    .unwrap();
     let store = admin_account_store(&database.pool);
     let first = store
         .list_plugin_accounts(PluginAccountListQuery {
@@ -426,6 +671,17 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
             .map(|account| account.id.as_str())
             .collect::<Vec<_>>(),
         ["acct_plugin_a"]
+    );
+    assert_eq!(
+        first.accounts[0]
+            .groups
+            .iter()
+            .map(|group| (&group.id, group.name.as_str(), group.enabled))
+            .collect::<Vec<_>>(),
+        vec![
+            (&group_primary, "Primary plugin group", true),
+            (&group_secondary, "Secondary plugin group", false),
+        ]
     );
     assert_eq!(
         first.next_cursor.as_ref().map(ProviderAccountId::as_str),
@@ -449,11 +705,19 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
         ["acct_plugin_b"]
     );
     assert_eq!(
+        second.accounts[0]
+            .groups
+            .iter()
+            .map(|group| &group.id)
+            .collect::<Vec<_>>(),
+        vec![&group_secondary]
+    );
+    assert_eq!(
         second.next_cursor.as_ref().map(ProviderAccountId::as_str),
         Some("acct_plugin_b")
     );
 
-    // 未指定 Provider 时按全局账号 ID 跨 Provider 分页，Provider 归属来自持久记录
+    // 未指定 Provider 时按全局账号 ID 跨 Provider 分页，Provider 归属与分组关联均来自持久记录
     let all = store
         .list_plugin_accounts(PluginAccountListQuery {
             provider_kind: None,
@@ -474,6 +738,24 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
             "acct_plugin_other"
         ]
     );
+    assert_eq!(
+        all.accounts
+            .iter()
+            .map(|account| {
+                account
+                    .groups
+                    .iter()
+                    .map(|group| group.id.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            vec![group_primary.as_str(), group_secondary.as_str()],
+            vec![group_secondary.as_str()],
+            Vec::<&str>::new(),
+            Vec::<&str>::new(),
+        ]
+    );
     assert!(all.next_cursor.is_none());
 
     database.close().await;
@@ -481,6 +763,7 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
 
 pub(super) fn credential(id: &str, user: &str) -> PreparedCredentialCreate {
     PreparedCredentialCreate {
+        preserve_catalog_etag: None,
         account_id: ProviderAccountId::new(id).unwrap(),
         provider_kind: ProviderKind::new("openai").unwrap(),
         name: "login account".into(),

@@ -337,6 +337,7 @@ impl SettingsStore for FixtureSettingsStore {
             rotation_strategy: RotationStrategy::Smart,
             updated_at: Utc::now(),
             values: gateway_admin::model::settings::RuntimeSettingsValues {
+                provider_settings: Default::default(),
                 openai_websocket_pool: Default::default(),
                 openai_request_settings: gateway_core::settings::OpenAiRequestSettings {
                     oauth_guardian_review_model: false,
@@ -452,6 +453,8 @@ fn total_record(
 ) -> UsageListRecord {
     UsageListRecord {
         platform_icon: None,
+        rate_limit_headers: None,
+        quota_credits_used: false,
         provider_account_upstream_peer: None,
         has_upstream_error: false,
         upstream_error_message: None,

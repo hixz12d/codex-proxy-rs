@@ -3,11 +3,13 @@
 use crate::client_error::capacity_error_for_client;
 use crate::data_plane::body::RequestDecodeError;
 use crate::data_plane::generation::DecodedGenerationRequest;
+use crate::data_plane::headers::forwardable_response_headers;
 
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode};
 use gateway_core::engine::EngineError;
 use gateway_core::error::ProviderErrorKind;
 use gateway_core::event::ProviderResponseHeader;
+use gateway_protocol::http::{RESPONSE_REQUEST_ID_HEADERS, preferred_response_request_id};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -119,9 +121,12 @@ pub(super) fn response_metadata_event(
     response_headers: &[ProviderResponseHeader],
 ) -> String {
     let mut headers = response_event_headers(response_headers);
+    let client_request_id = preferred_response_request_id(|name| headers.get(name)?.as_str())
+        .unwrap_or(request_id)
+        .to_owned();
     headers
         .entry("x-request-id".to_owned())
-        .or_insert_with(|| Value::String(request_id.to_owned()));
+        .or_insert(Value::String(client_request_id));
     json!({
         "type": "response.metadata",
         "headers": headers,
@@ -130,26 +135,12 @@ pub(super) fn response_metadata_event(
 }
 
 fn response_event_headers(response_headers: &[ProviderResponseHeader]) -> Map<String, Value> {
-    let connection_options =
-        crate::data_plane::headers::response_connection_options(response_headers);
     let mut headers = Map::new();
-    for header in response_headers {
-        if !crate::data_plane::headers::response_header_is_forwardable(
-            header.name(),
-            &connection_options,
-        ) {
-            continue;
-        }
-        let Ok(name) = HeaderName::from_bytes(header.name().as_bytes()) else {
+    for (_, name, http_value) in forwardable_response_headers(response_headers) {
+        let Ok(value) = std::str::from_utf8(http_value.as_bytes()) else {
             continue;
         };
-        let Ok(http_value) = HeaderValue::from_bytes(header.value()) else {
-            continue;
-        };
-        let Ok(value) = std::str::from_utf8(header.value()) else {
-            continue;
-        };
-        if matches!(name.as_str(), "x-request-id" | "x-oai-request-id")
+        if RESPONSE_REQUEST_ID_HEADERS.contains(&name.as_str())
             && (value.trim().is_empty() || http_value.to_str().is_err())
         {
             continue;
@@ -181,9 +172,13 @@ pub(super) fn initial_engine_error_event(
         response_event_headers(response_headers)
     };
     if upstream.is_none() {
+        if let Some(seconds) = crate::client_error::retry_after_seconds(&gateway) {
+            headers.insert("retry-after".to_owned(), Value::String(seconds.to_string()));
+        }
         // 会话 opening 身份不证明当前失败属于该请求；仅保留其他允许的会话头
-        headers.remove("x-request-id");
-        headers.remove("x-oai-request-id");
+        for name in RESPONSE_REQUEST_ID_HEADERS {
+            headers.remove(name);
+        }
     }
     let status = if provider
         .is_some_and(|error| error.kind() == ProviderErrorKind::UpstreamCapacityUnavailable)
@@ -221,7 +216,7 @@ pub(super) fn initial_engine_error_event(
 }
 
 fn has_request_id(headers: &Map<String, Value>) -> bool {
-    headers.contains_key("x-request-id") || headers.contains_key("x-oai-request-id")
+    preferred_response_request_id(|name| headers.get(name)?.as_str()).is_some()
 }
 
 pub(super) fn error_event(

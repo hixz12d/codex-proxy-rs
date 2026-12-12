@@ -261,6 +261,39 @@ async fn openai_bundle_exposes_one_core_provider_and_drains_worker_contributions
 }
 
 #[tokio::test]
+async fn request_credit_indicator_requires_exhaustion_of_the_active_limit_and_available_credits() {
+    let provider = provider_openai::initialize(
+        valid_config().config.clone(),
+        provider_ports(),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .unwrap()
+    .admin;
+    for (active, reached, allowed, credits, expected) in [
+        ("codex", "true", "false", "true", true),
+        ("codex", "false", "true", "true", false),
+        ("premium", "true", "false", "true", false),
+        ("codex", "true", "false", "false", false),
+        ("codex", "true", "true", "true", false),
+    ] {
+        let headers = json!([
+            ["x-codex-active-limit", active],
+            ["x-codex-limit-reached", reached],
+            ["x-codex-allowed", allowed],
+            ["x-codex-credits-has-credits", credits],
+            ["x-codex-credits-unlimited", "false"],
+        ]);
+        assert_eq!(
+            provider.response_used_quota_credits(&headers),
+            expected,
+            "{headers}"
+        );
+    }
+    assert!(!provider.response_used_quota_credits(&json!(null)));
+}
+
+#[tokio::test]
 async fn quota_forecast_observation_reuses_protocol_parser_and_keeps_window_identity() {
     let config = valid_config();
     let bundle = provider_openai::initialize(
@@ -475,6 +508,7 @@ async fn copying_builtin_prices_keeps_cache_read_and_write_fallback_costs() {
     for model in [
         "gpt-4",
         "gpt-4o",
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6-astra",
@@ -603,7 +637,7 @@ async fn openai_admin_provider_exposes_live_wire_profile_and_validated_billing()
 }
 
 #[tokio::test]
-async fn openai_legacy_billing_should_not_infer_long_context_flag() {
+async fn openai_billing_reconstruction_does_not_infer_long_context_flag() {
     let config = valid_config();
     let bundle = provider_openai::initialize(
         config.config.clone(),
@@ -626,7 +660,7 @@ async fn openai_legacy_billing_should_not_infer_long_context_flag() {
                 amount: "1.5".parse().expect("stored total"),
             },
         })
-        .expect("legacy billing")
+        .expect("reconstructed billing")
         .expect("matching billing breakdown");
 
     assert_eq!(billing.total_amount.amount.as_str(), "1.5");
@@ -1064,6 +1098,7 @@ async fn openai_admin_batch_quota_isolates_stale_and_invalid_observations() {
             };
             store
                 .compare_and_swap_quota(QuotaObservation {
+                    merge_base: None,
                     quota_pause: None,
                     expected_connection: None,
                     account_id: account.id().clone(),
@@ -1416,6 +1451,7 @@ async fn openai_admin_projects_free_plan_from_cached_quota_when_account_claims_o
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -1535,6 +1571,7 @@ async fn openai_admin_provider_projects_official_codex_quota_and_independent_buc
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -1639,6 +1676,7 @@ async fn openai_admin_keeps_confirmed_exhaustion_separate_from_raw_usage_display
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -1752,6 +1790,7 @@ async fn openai_admin_preserves_expired_window_usage_and_exhaustion_attribution(
         };
         store
             .compare_and_swap_quota(QuotaObservation {
+                merge_base: None,
                 quota_pause: None,
                 expected_connection: None,
                 plan_type: None,

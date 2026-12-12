@@ -988,6 +988,8 @@ async fn usage_route_projects_request_facts_and_billing() {
         .expect("usage records")
         .push(UsageListRecord {
             platform_icon: None,
+            rate_limit_headers: None,
+            quota_credits_used: false,
             provider_account_upstream_peer: None,
             has_upstream_error: false,
             upstream_error_message: None,
@@ -1111,6 +1113,7 @@ async fn usage_route_projects_request_facts_and_billing() {
         agy.provider_account_plan_type = Some("g1-pro-tier".to_owned());
         agy.provider_account_plan_type_display = Some("Pro subscription".to_owned());
         records.push(agy);
+        records[0].quota_credits_used = true;
     }
     let response = observability::router::<AdminTestState>()
         .with_state(fixture.state())
@@ -1130,6 +1133,9 @@ async fn usage_route_projects_request_facts_and_billing() {
         .expect("usage response body");
     let value: serde_json::Value = serde_json::from_slice(&body).expect("usage response JSON");
 
+    assert_eq!(value["data"]["items"][0]["quotaCreditsUsed"], true);
+    assert_eq!(value["data"]["items"][3]["quotaCreditsUsed"], false);
+    assert!(value["data"]["items"][0].get("rateLimitHeaders").is_none());
     assert_eq!(value["data"]["items"][5]["accountPlanType"], "g1-pro-tier");
     assert_eq!(
         value["data"]["items"][5]["accountPlanTypeDisplay"],
@@ -2077,6 +2083,9 @@ async fn dashboard_summary_identifies_trend_metrics_and_account_usage_values() {
         assert_eq!(status, StatusCode::OK, "{kind}: {value}");
         let accounts = value["data"]["accountUsage"].as_array().unwrap();
         assert_eq!(accounts.len(), 5);
+        let window = &accounts[3]["usageWindow"];
+        assert_eq!(window.get("resetAt"), Some(&serde_json::Value::Null));
+        assert_eq!(window["resetAtDisplay"], "—");
         for (account, (metric, raw, last_used_at)) in accounts.iter().zip([
             ("tokens", Some(2_000), Some(now)),
             ("tokens", Some(0), None),
