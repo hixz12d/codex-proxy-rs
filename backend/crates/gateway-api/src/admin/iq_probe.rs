@@ -12,9 +12,9 @@ use axum::{
     routing::{get, post},
 };
 use gateway_admin::model::iq_probe::{
-    IQ_PROBE_MAX_ROUND_ACCOUNTS, IqProbeQuestion, IqProbeRound, IqProbeSettings,
+    IQ_PROBE_MAX_ROUND_ACCOUNTS, IqProbeQuestion, IqProbeSettings,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{AdminAuth, AdminEnvelope, AdminError, AdminJson, AdminQuery, AdminResponse};
 
@@ -77,11 +77,6 @@ impl From<SettingsRequest> for IqProbeSettings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RoundsQuery {
     account_ids: Option<String>,
-}
-
-#[derive(Serialize)]
-struct RoundsView {
-    items: Vec<IqProbeRound>,
 }
 
 pub fn router<S>() -> Router<S>
@@ -162,14 +157,11 @@ where
     S: SessionState + Send + Sync,
 {
     let account_ids = parse_account_ids(query.account_ids.as_deref())?;
-    let items = state
+    let view = state
         .admin_services()
         .iq_probe()
         .recent_rounds(&account_ids)
         .await
         .map_err(map_error)?;
-    Ok(AdminResponse::new(
-        StatusCode::OK,
-        AdminEnvelope::ok(RoundsView { items }),
-    ))
+    Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(view)))
 }

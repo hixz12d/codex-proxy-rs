@@ -1,9 +1,14 @@
 import type { Ref } from 'vue'
 import type { Account } from '@/api'
-import type { IqProbeRound } from '@/api/modules/iq-probe'
+import type { IqProbePausedAccount, IqProbeRound } from '@/api/modules/iq-probe'
 
-import { onScopeDispose, shallowRef, watch } from 'vue'
+import { shallowRef, watch } from 'vue'
 import { getIqProbeRounds } from '@/api/modules/iq-probe'
+
+export interface AccountProbeResult {
+  rounds: IqProbeRound[]
+  pause?: IqProbePausedAccount
+}
 
 /**
  * 账号列表每次加载或刷新后按当前页账号取降智检测结果
@@ -11,45 +16,38 @@ import { getIqProbeRounds } from '@/api/modules/iq-probe'
  */
 export function useIqProbeRounds(accounts: Ref<Account[]>) {
   // 取数成功后才有值；未取到或失败时为 null，格子统一显示占位
-  const roundsByAccount = shallowRef<Map<string, IqProbeRound[]> | null>(null)
-  let controller: AbortController | undefined
+  const resultsByAccount = shallowRef<Map<string, AccountProbeResult> | null>(null)
 
-  async function load(accountIds: string[]) {
-    controller?.abort()
-    if (accountIds.length === 0) {
-      roundsByAccount.value = new Map()
+  watch(accounts, async (rows, _, onCleanup) => {
+    resultsByAccount.value = null
+    const grouped = new Map<string, AccountProbeResult>()
+    for (const row of rows)
+      grouped.set(row.id, { rounds: [] })
+    if (!grouped.size)
       return
-    }
 
     const current = new AbortController()
-    controller = current
+    onCleanup(() => current.abort())
     try {
-      const { items } = await getIqProbeRounds(accountIds, { silent: true, signal: current.signal })
+      const { items, pausedAccounts } = await getIqProbeRounds([
+        ...grouped.keys(),
+      ], { silent: true, signal: current.signal })
       if (current.signal.aborted)
         return
-      const grouped = new Map<string, IqProbeRound[]>()
-      for (const round of items) {
-        const list = grouped.get(round.accountId)
-        if (list)
-          list.push(round)
-        else
-          grouped.set(round.accountId, [round])
+      for (const round of items)
+        grouped.get(round.accountId)?.rounds.push(round)
+      // 历史可能已清理，当前暂停以同一响应的独立名单为准
+      for (const pause of pausedAccounts ?? []) {
+        const result = grouped.get(pause.accountId)
+        if (result)
+          result.pause = pause
       }
-      roundsByAccount.value = grouped
+      resultsByAccount.value = grouped
     }
     catch {
-      if (!current.signal.aborted)
-        roundsByAccount.value = null
+      // 附加信息不可用时保留占位，不能将查询失败视作解除暂停
     }
-  }
-
-  watch(accounts, (rows) => {
-    void load([
-      ...new Set(rows.map(row => row.id)),
-    ])
   }, { immediate: true })
 
-  onScopeDispose(() => controller?.abort())
-
-  return { roundsByAccount }
+  return { resultsByAccount }
 }

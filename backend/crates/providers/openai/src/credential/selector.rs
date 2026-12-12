@@ -735,7 +735,7 @@ impl CodexCredentialSelector {
         cyber_policy_session_key: Option<&ProviderSessionAffinityKey>,
         model: CodexSelectionModel<'_>,
         follow_only: bool,
-        mut queue_policy: ConcurrencyQueuePolicy,
+        queue_policy: ConcurrencyQueuePolicy,
         queue_rejection: Option<QueueRejection>,
     ) -> Result<CodexCredentialLease, CredentialSelectionError> {
         let adapter_model = match model {
@@ -747,6 +747,8 @@ impl CodexCredentialSelector {
         };
         let eligibility = request.attempt.account_eligibility();
         let diagnostic = eligibility.bypasses_local_eligibility();
+        let (mut queue_policy, priority) = eligibility.capacity_queue(queue_policy);
+        let paused = |id: &ProviderAccountId| !diagnostic && self.leases.is_account_paused(id);
         let mut binding_key = request.session_affinity_key.filter(|_| !diagnostic);
         let cache_preference = request
             .session_affinity_observation
@@ -771,7 +773,7 @@ impl CodexCredentialSelector {
             .attempt
             .account_selection_policy()
             .openai_guardian_reserved_concurrency();
-        let prioritized = request.guardian && reserve > 0;
+        let prioritized = request.guardian && reserve > 0 && !eligibility.is_iq_probe();
         let reserved_concurrency = if prioritized { reserve } else { 0 };
         let concurrency_pool = if prioritized {
             ProviderConcurrencyPool::Reserved
@@ -816,7 +818,7 @@ impl CodexCredentialSelector {
         .with_priority(if prioritized {
             WaitPriority::High
         } else {
-            WaitPriority::Normal
+            priority
         });
         let projection_key = match (model, request.attempt.account_scope()) {
             (CodexSelectionModel::Requested(model), Some(scope))
@@ -930,6 +932,7 @@ impl CodexCredentialSelector {
                 .into_iter()
                 .filter(|account| {
                     account.provider() == &self.provider_kind
+                        && eligibility.allows_probe_target(account, model.model())
                         && (diagnostic
                             || request
                                 .attempt
@@ -1116,12 +1119,13 @@ impl CodexCredentialSelector {
                 continue 'capacity;
             }
             let follow_only = follow_only && image_primary_to_keep.is_none();
-            let (rate_limits, model_rate_limited_accounts) = if diagnostic {
-                Default::default()
-            } else {
-                self.load_candidate_cooldowns(&accounts, &account_ids, &native_accounts, model)
-                    .await
-            };
+            let (rate_limits, model_rate_limited_accounts) =
+                if diagnostic && !eligibility.is_iq_probe() {
+                    Default::default()
+                } else {
+                    self.load_candidate_cooldowns(&accounts, &account_ids, &native_accounts, model)
+                        .await
+                };
             let policy = request.attempt.account_selection_policy();
             let client_key = request.attempt.client_api_key_ref();
             let use_assignment_cursor = policy.strategy() == RotationStrategy::RoundRobin
@@ -1256,6 +1260,12 @@ impl CodexCredentialSelector {
                     .publish(key.clone(), projection_started, &candidates);
             }
             drop(projection_fill);
+            // 缓存只复用容量观测，暂停变更要在每次绑定与排队重查时生效
+            candidates.retain(|candidate| !paused(candidate.account.id()));
+            if queued_account.as_ref().is_some_and(paused) {
+                refresh_candidates = true;
+                continue 'capacity;
+            }
             if !planned_resets.is_empty() {
                 for candidate in &mut candidates {
                     candidate.planned_weekly_reset =
@@ -1571,7 +1581,7 @@ impl CodexCredentialSelector {
                             .map_err(binding_wait_error)?;
                         continue 'capacity;
                     }
-                    if !diagnostic && queue_policy.max_waiting > 0 && !wait_candidates.is_empty() {
+                    if queue_policy.max_waiting > 0 && !wait_candidates.is_empty() {
                         AccountSelector
                             .wait_for_capacity(
                                 &mut waiting,
@@ -1704,9 +1714,12 @@ impl CodexCredentialSelector {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                if !diagnostic && account.quota_paused() {
+                if (!diagnostic && account.quota_paused()) || paused(account.id()) {
                     refresh_candidates = true;
                     continue 'capacity;
+                }
+                if !eligibility.allows_probe_target(&account, model.model()) {
+                    return Err(CredentialSelectionError::NoEligibleCredential);
                 }
                 // 凭据重读和插件选号都可能挂起，取得租约前再次让位于新队首
                 if !waiting.can_try(account.id()) {
@@ -1717,18 +1730,21 @@ impl CodexCredentialSelector {
                     eligibility.allows_account_state_mutation(account.enabled());
                 let guard = match self
                     .leases
-                    .try_acquire(ProviderLeaseRequest::Scheduling(
-                        ProviderSchedulingLeaseRequest::new(
-                            self.provider_kind.clone(),
-                            account.id().clone(),
-                            account.revision(),
-                            context.concurrency_limit(selected),
-                            request.attempt.deadline(),
-                        )
-                        .with_metadata(request.attempt.lease_metadata())
-                        .with_concurrency_pool(concurrency_pool)
-                        .with_cancellation(request.attempt.cancellation().clone()),
-                    ))
+                    .try_acquire_for_selection(
+                        ProviderLeaseRequest::Scheduling(
+                            ProviderSchedulingLeaseRequest::new(
+                                self.provider_kind.clone(),
+                                account.id().clone(),
+                                account.revision(),
+                                context.concurrency_limit(selected),
+                                request.attempt.deadline(),
+                            )
+                            .with_metadata(request.attempt.lease_metadata())
+                            .with_concurrency_pool(concurrency_pool)
+                            .with_cancellation(request.attempt.cancellation().clone()),
+                        ),
+                        eligibility.is_iq_probe(),
+                    )
                     .await?
                 {
                     ProviderLeaseAcquisition::Busy { retry_after } => {
@@ -1748,6 +1764,41 @@ impl CodexCredentialSelector {
                     }
                     ProviderLeaseAcquisition::Acquired(guard) => guard,
                 };
+                if paused(account.id())
+                    || (waiting.queued_key() == Some(account.id())
+                        && !waiting.can_try(account.id()))
+                {
+                    guard.release().await?;
+                    refresh_candidates = true;
+                    continue 'capacity;
+                }
+                if eligibility.is_iq_probe() {
+                    let current = self
+                        .repository
+                        .store()
+                        .get_account(account.id())
+                        .await
+                        .map_err(|source| {
+                            CredentialSelectionError::Store(ErrorSource::new(source))
+                        })?;
+                    if !current.as_ref().is_some_and(|current| {
+                        current.revision() == account.revision()
+                            && eligibility.allows_probe_target(current, model.model())
+                    }) || !self
+                        .load_candidate_cooldowns(
+                            std::slice::from_ref(&account),
+                            std::slice::from_ref(account.id()),
+                            &native_accounts,
+                            model,
+                        )
+                        .await
+                        .0
+                        .is_empty()
+                    {
+                        guard.release().await?;
+                        return Err(CredentialSelectionError::NoEligibleCredential);
+                    }
+                }
                 let session_ttl = policy.session_affinity_ttl();
                 // 分界点先于绑定写入：绑定一旦迁到新账号，后续请求必须能读到分界点
                 if let (Some(key), Some(tail)) = (binding_key, migration_tail.as_deref())
@@ -1789,6 +1840,11 @@ impl CodexCredentialSelector {
                     }
                     _ => claim.map(ProviderAccountAdmission::Session),
                 };
+                if paused(account.id()) {
+                    guard.release().await?;
+                    refresh_candidates = true;
+                    continue 'capacity;
+                }
                 if let Some(admission) = admission
                     && !self
                         .admit_selected_account(
@@ -1820,6 +1876,11 @@ impl CodexCredentialSelector {
                     }
                     _ => None,
                 };
+                if paused(account.id()) {
+                    guard.release().await?;
+                    refresh_candidates = true;
+                    continue 'capacity;
+                }
                 if let Some(through) = strip_bound_history_through.as_deref() {
                     request.attempt.trace().record(
                         "account.bound_history_migration",

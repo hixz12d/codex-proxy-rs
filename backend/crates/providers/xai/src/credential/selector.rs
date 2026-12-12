@@ -131,14 +131,18 @@ impl GrokAccountSessionSelector {
         request: &GrokSessionSelection,
         queue_policy: ConcurrencyQueuePolicy,
     ) -> Result<SelectedGrokSession, GrokSessionSelectorError> {
+        let eligibility = request.eligibility();
+        let diagnostic = eligibility.bypasses_local_eligibility();
+        let paused = |id: &ProviderAccountId| !diagnostic && self.scheduling.is_account_paused(id);
+        let (queue_policy, priority) = eligibility.capacity_queue(queue_policy);
         let mut waiting = CapacityWait::new(
             &self.waiting,
             queue_policy,
             request.deadline().at(),
             request.concurrency_wait_budget(),
-        );
+        )
+        .with_priority(priority);
         'refresh: loop {
-            let diagnostic = request.eligibility().bypasses_local_eligibility();
             // store 侧常规调度列表不包含停用账号；管理端诊断要对固定账号执行真实上游
             // 验证，这里把不在列表里的 required 账号显式补回候选
             let mut accounts =
@@ -166,6 +170,14 @@ impl GrokAccountSessionSelector {
             {
                 accounts.push(account);
             }
+            // 暂停账号不接业务请求；降智检测只看指定账号，并按当前状态和模型权限复核
+            accounts.retain(|account| {
+                !paused(account.id())
+                    && (!eligibility.is_iq_probe()
+                        || request.required_account() == Some(account.id()))
+                    && eligibility
+                        .allows_probe_target(account, Some(request.upstream_model().as_str()))
+            });
             let catalog_eligible = self.eligible_upstreams(request, accounts).await;
             if catalog_eligible.is_empty() {
                 return Err(GrokSessionSelectorError::NoEligibleSession);
@@ -192,7 +204,7 @@ impl GrokAccountSessionSelector {
                         gateway_core::error::ErrorSource::new(source),
                     ))
                 })?;
-            let runtime_cooldowns = if diagnostic {
+            let runtime_cooldowns = if diagnostic && !eligibility.is_iq_probe() {
                 std::collections::BTreeMap::new()
             } else {
                 self.runtime_cooldowns(&catalog_eligible, request.upstream_model())
@@ -339,23 +351,34 @@ impl GrokAccountSessionSelector {
                 let capacity = AccountSelector.capacity_snapshot(&candidates, &context);
                 let selected = selection.candidate();
                 let selected_id = selected.account.id().clone();
+                if paused(&selected_id) {
+                    continue 'refresh;
+                }
+                if !waiting.can_try(&selected_id) {
+                    context.busy_accounts.insert(selected_id);
+                    capacity_denied = true;
+                    continue;
+                }
                 let selected_revision = selected.account.revision();
                 let allows_account_state_mutation = request
                     .eligibility()
                     .allows_account_state_mutation(selected.account.enabled());
                 let lease = self
                     .scheduling
-                    .try_acquire(ProviderLeaseRequest::Scheduling(
-                        ProviderSchedulingLeaseRequest::new(
-                            self.provider_kind.clone(),
-                            selected_id.clone(),
-                            selected_revision,
-                            context.concurrency_limit(selected),
-                            request.deadline(),
-                        )
-                        .with_metadata(request.lease_metadata.clone())
-                        .with_cancellation(request.cancellation().clone()),
-                    ))
+                    .try_acquire_for_selection(
+                        ProviderLeaseRequest::Scheduling(
+                            ProviderSchedulingLeaseRequest::new(
+                                self.provider_kind.clone(),
+                                selected_id.clone(),
+                                selected_revision,
+                                context.concurrency_limit(selected),
+                                request.deadline(),
+                            )
+                            .with_metadata(request.lease_metadata.clone())
+                            .with_cancellation(request.cancellation().clone()),
+                        ),
+                        eligibility.is_iq_probe(),
+                    )
                     .await
                     .map_err(|source| {
                         GrokSessionSelectorError::Unavailable(Some(
@@ -374,6 +397,13 @@ impl GrokAccountSessionSelector {
                     }
                 };
 
+                if paused(&selected_id)
+                    || (waiting.queued_key() == Some(&selected_id)
+                        && !waiting.can_try(&selected_id))
+                {
+                    guard.release().await.map_err(affinity_unavailable)?;
+                    continue 'refresh;
+                }
                 let loaded = self
                     .repository
                     .load_session(&selected_id, selected_revision)
@@ -383,6 +413,25 @@ impl GrokAccountSessionSelector {
                             gateway_core::error::ErrorSource::new(source),
                         ))
                     })?;
+                if paused(&selected_id) {
+                    guard.release().await.map_err(affinity_unavailable)?;
+                    continue 'refresh;
+                }
+                if eligibility.is_iq_probe()
+                    && (!eligibility.allows_probe_target(
+                        &loaded.account,
+                        Some(request.upstream_model().as_str()),
+                    ) || !self
+                        .runtime_cooldowns(
+                            std::slice::from_ref(&loaded.account),
+                            request.upstream_model(),
+                        )
+                        .await
+                        .is_empty())
+                {
+                    guard.release().await.map_err(affinity_unavailable)?;
+                    return Err(GrokSessionSelectorError::NoEligibleSession);
+                }
                 if !diagnostic
                     && loaded
                         .refresh_token_expires_at
@@ -458,6 +507,10 @@ impl GrokAccountSessionSelector {
                         .bound_account()
                         .is_some_and(|bound| bound != session.account_id());
                 }
+                if paused(session.account_id()) {
+                    guard.release().await.map_err(affinity_unavailable)?;
+                    continue 'refresh;
+                }
                 let session = session.with_lease_guard(guard);
                 if !waiting.elapsed().is_zero() {
                     tracing::info!(
@@ -481,7 +534,7 @@ impl GrokAccountSessionSelector {
             {
                 wait_candidates.retain(|account| account == bound);
             }
-            if !diagnostic && queue_policy.max_waiting > 0 && !wait_candidates.is_empty() {
+            if queue_policy.max_waiting > 0 && !wait_candidates.is_empty() {
                 AccountSelector
                     .wait_for_capacity(&mut waiting, &wait_candidates, &candidates, &context)
                     .await

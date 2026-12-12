@@ -743,19 +743,26 @@
         "passed": "通過",
         "passedAfterRetry": "追問後通過",
         "failed": "不及格",
-        "error": "沒測成"
+        "error": "沒測成",
+        "overloaded": "持續過載"
       },
       "actions": {
         "none": "無",
         "disabled": "已停用",
-        "breakerHeld": "熔斷未停"
+        "breakerHeld": "熔斷未停",
+        "paused": "已暫停接單",
+        "held": "受保護未暫停",
+        "kept": "繼續暫停",
+        "resumed": "已解除過載暫停"
       },
       "attemptVerdicts": {
         "pass": "算對",
         "fail": "算錯",
         "unclear": "沒答清",
-        "error": "出錯"
-      }
+        "error": "出錯",
+        "overloaded": "過載"
+      },
+      "currentPause": "過載暫停 · 復測 {count}/2"
     },
     "page": {
       "description": "維護賬號池，查看可用性、配額與使用狀態",

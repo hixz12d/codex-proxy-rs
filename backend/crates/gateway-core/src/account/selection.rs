@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::FutureExt;
 
-use crate::concurrency::{CapacityWait, ConcurrencyQueuePolicy, QueueRejection};
+use crate::concurrency::{CapacityWait, ConcurrencyQueuePolicy, QueueRejection, WaitPriority};
 use crate::identity::ProviderKind;
 
 use super::{
@@ -771,18 +771,31 @@ impl AccountSelectionContext {
 
 /// 选择账号时是否执行本地调度资格投影
 ///
-/// 管理端对指定账号执行诊断时，会直接向上游确认实际状态；该模式跳过
-/// `enabled`、可用性、冷却和 token 到期等本地投影，仍保留租约和并发
-/// 约束，且只能与固定账号约束组合使用
+/// 诊断固定账号且不使用客户端范围，降智检测仍要求账号正常并遵守模型权限
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccountEligibilityPolicy {
     #[default]
     Enforce,
     BypassForDiagnostic,
     FreezeRecovery,
+    IqProbe,
 }
 
 impl AccountEligibilityPolicy {
+    #[must_use]
+    pub const fn is_iq_probe(self) -> bool {
+        matches!(self, Self::IqProbe)
+    }
+
+    /// 诊断没有客户端授权快照，检测在等位和取得租约后按账号当前权限复核
+    #[must_use]
+    pub fn allows_probe_target(self, account: &ProviderAccount, model: Option<&str>) -> bool {
+        !self.is_iq_probe()
+            || (model.is_some_and(|model| account.model_access().allows(model))
+                && account.status_projection(SystemTime::now(), None).status
+                    == AccountStatus::Normal)
+    }
+
     #[must_use]
     pub const fn bypasses_local_eligibility(self) -> bool {
         !matches!(self, Self::Enforce)
@@ -794,7 +807,32 @@ impl AccountEligibilityPolicy {
         match self {
             Self::Enforce => true,
             Self::BypassForDiagnostic => enabled,
-            Self::FreezeRecovery => false,
+            Self::FreezeRecovery | Self::IqProbe => false,
+        }
+    }
+
+    /// 检测独立等位，保留单次探测的出站预算，其他诊断继续直接返回容量结果
+    #[must_use]
+    pub const fn capacity_queue(
+        self,
+        configured: ConcurrencyQueuePolicy,
+    ) -> (ConcurrencyQueuePolicy, WaitPriority) {
+        match self {
+            Self::IqProbe => (
+                ConcurrencyQueuePolicy {
+                    max_waiting: 1,
+                    timeout: Duration::from_secs(30),
+                },
+                WaitPriority::High,
+            ),
+            Self::Enforce => (configured, WaitPriority::Normal),
+            Self::BypassForDiagnostic | Self::FreezeRecovery => (
+                ConcurrencyQueuePolicy {
+                    max_waiting: 0,
+                    ..configured
+                },
+                WaitPriority::Normal,
+            ),
         }
     }
 }
@@ -1122,7 +1160,7 @@ impl AccountSelector {
         {
             return Some(AccountSchedulingBlocker::OutsideClientScope);
         }
-        if !context.eligibility.bypasses_local_eligibility() {
+        if !context.eligibility.bypasses_local_eligibility() || context.eligibility.is_iq_probe() {
             let status = candidate
                 .account
                 .status_projection(context.now, candidate.signals.cooldown)

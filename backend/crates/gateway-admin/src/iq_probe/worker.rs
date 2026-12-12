@@ -9,30 +9,35 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use gateway_core::account::ProviderAccountId;
-use gateway_core::engine::probe::AccountProbeTarget;
+use gateway_core::engine::probe::{AccountProbeErrorSource, AccountProbeTarget};
+use gateway_core::error::GatewayErrorKind;
 use gateway_core::routing::UpstreamModelId;
 use gateway_core::task::{
     ScheduledTask, WorkerContribution, WorkerCycleContext, WorkerId, WorkerKind,
     WorkerLeaseRequest, WorkerRegistration, WorkerRunnable, WorkerSchedule, WorkerTaskError,
 };
+use gateway_core::upstream::UpstreamSendState;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 use super::judge::{judge, round_outcome};
+use super::recovery::{protection, update_schedule};
 use crate::freeze_recovery::{
     WORKER_INITIAL_BACKOFF, WORKER_LEASE_RENEWAL, WORKER_LEASE_TTL, WORKER_MAXIMUM_BACKOFF,
 };
 use crate::model::accounts::{
-    AccountConnectionTestEvent, AccountConnectionTestOptions, AccountListQuery, AccountStatus,
-    BatchUpdateAccounts,
+    AccountConnectionTestEvent, AccountConnectionTestOptions, AccountListQuery, AccountRecord,
+    AccountStatus, BatchUpdateAccounts,
 };
 use crate::model::iq_probe::{
     IQ_PROBE_ANSWER_MAX_CHARS, IQ_PROBE_BREAKER_WINDOW_MINUTES, IqProbeAction, IqProbeAttempt,
-    IqProbeAttemptVerdict, IqProbeKind, IqProbeOutcome, IqProbeQuestion, IqProbeQuestionResult,
-    IqProbeQuestionVerdict, IqProbeRound, IqProbeRoundDetail, IqProbeScheduleRow, IqProbeSettings,
+    IqProbeAttemptVerdict, IqProbeKind, IqProbeOutcome, IqProbePauseAction, IqProbePending,
+    IqProbeQuestion, IqProbeQuestionResult, IqProbeQuestionVerdict, IqProbeRound,
+    IqProbeRoundDetail, IqProbeScheduleRow, IqProbeSettings,
 };
-use crate::model::{AdminError, MutationActor, MutationContext, PageSize};
-use crate::ports::iq_probe::IqProbeStore;
-use crate::ports::store::{AccountRuntimeStore, AccountStore};
+use crate::model::{AdminError, MutationActor, MutationContext, PageSize, Revision};
+use crate::ports::iq_probe::{IqProbeCommit, IqProbeProtection, IqProbeSettlement, IqProbeStore};
+use crate::ports::store::{AccountGroupStore, AccountRuntimeStore, AccountStore};
 use crate::use_case::accounts::AccountsService;
 
 /// 周期只负责排期和发起考试，考试本身在后台执行，不受周期长短限制
@@ -46,8 +51,6 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(180);
 const ROUND_RETENTION_DAYS: i64 = 7;
 /// 清理过期轮次的最短间隔
 const ROUND_PURGE_INTERVAL_MINUTES: i64 = 60;
-/// 停号日志里回答的最大字符数
-const LOG_ANSWER_CHARS: usize = 200;
 /// 失败原因摘要的最大字符数
 const ERROR_SUMMARY_CHARS: usize = 300;
 
@@ -57,6 +60,9 @@ pub struct IqProbeWorkerDeps {
     pub accounts: Arc<dyn AccountsService>,
     pub store: Arc<dyn AccountStore>,
     pub runtime: Arc<dyn AccountRuntimeStore>,
+    pub groups: Arc<dyn AccountGroupStore>,
+    pub revisions: tokio::sync::watch::Receiver<u64>,
+    pub settlement_lock: Arc<tokio::sync::Mutex<()>>,
     pub probes: Arc<dyn IqProbeStore>,
 }
 
@@ -64,17 +70,16 @@ pub struct IqProbeTask {
     runner: RoundRunner,
     /// 正在考试的账号；同一账号上一轮没结束时不开新一轮
     running: Arc<Mutex<HashSet<String>>>,
+    tasks: Mutex<JoinSet<()>>,
     last_purge_at: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl IqProbeTask {
     pub fn new(deps: IqProbeWorkerDeps) -> Self {
         Self {
-            runner: RoundRunner {
-                deps,
-                disable_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
+            runner: RoundRunner { deps },
             running: Arc::new(Mutex::new(HashSet::new())),
+            tasks: Mutex::new(JoinSet::new()),
             last_purge_at: Mutex::new(None),
         }
     }
@@ -111,11 +116,20 @@ impl IqProbeTask {
     /// 单个周期的检测逻辑；所有失败只记日志
     async fn run_cycle_inner(&self) {
         let now = Utc::now();
+        // 回收已结束任务，Worker 被移除时 JoinSet 同时取消剩余等位和提问
+        {
+            let mut tasks = lock(&self.tasks);
+            while let Some(result) = tasks.try_join_next() {
+                if result.is_err() {
+                    warn!("降智检测任务异常退出");
+                }
+            }
+        }
         // 清理不依赖开关，关闭检测后旧结果仍按保留期删除
         self.purge(now).await;
-        let (settings, cursor) = match self.probes().load_settings().await {
-            Ok(Some((settings, _, cursor))) => (settings, cursor),
-            Ok(None) => (IqProbeSettings::default(), None),
+        let (settings, revision, cursor) = match self.probes().load_settings().await {
+            Ok(Some(settings)) => settings,
+            Ok(None) => return,
             Err(error) => {
                 warn!(error = %error, "读取降智检测设置失败");
                 return;
@@ -124,7 +138,7 @@ impl IqProbeTask {
         if !settings.enabled || settings.questions.is_empty() {
             return;
         }
-        let Some(accounts) = self.normal_accounts().await else {
+        let Some((_, accounts)) = self.runner.normal_accounts(|account| account.id).await else {
             return;
         };
         let mut schedule = match self.probes().list_schedule().await {
@@ -137,12 +151,47 @@ impl IqProbeTask {
                 return;
             }
         };
-        self.assign_slots(&accounts, &mut schedule, cursor, &settings, now)
-            .await;
+        let mut slots = Vec::new();
+        let mut cursor = cursor;
+        let stagger = chrono::Duration::minutes(i64::from(settings.stagger_minutes));
+        for id in &accounts {
+            if !schedule.contains_key(id) {
+                let at = cursor.map_or(now, |at| (at + stagger).max(now));
+                slots.push((id.clone(), at));
+                cursor = Some(at);
+            }
+        }
+        if !slots.is_empty() {
+            if let Err(error) = self.probes().assign_slots(revision, &slots).await {
+                warn!(error = %error, "写入降智检测排期失败");
+                return;
+            }
+            match self.probes().list_schedule().await {
+                Ok(rows) => {
+                    schedule = rows
+                        .into_iter()
+                        .map(|row| (row.account_id.clone(), row))
+                        .collect()
+                }
+                Err(error) => {
+                    warn!(error = %error, "读取降智检测排期失败");
+                    return;
+                }
+            }
+        }
         let settings = Arc::new(settings);
-        for account_id in &accounts {
-            if let Some(row) = schedule.get(account_id) {
-                self.start_due_round(row, &settings, now).await;
+        // 恢复复测独立于普通排期，发题前仍然复核其他账号限制
+        for row in schedule
+            .values()
+            .filter(|row| row.recovery_passes.is_some())
+        {
+            self.start_due_round(row, revision, &settings, now);
+        }
+        for account_id in accounts {
+            if let Some(row) = schedule.get(&account_id)
+                && row.recovery_passes.is_none()
+            {
+                self.start_due_round(row, revision, &settings, now);
             }
         }
     }
@@ -172,121 +221,29 @@ impl IqProbeTask {
         }
     }
 
-    /// 按 id 升序列出状态为正常的账号
-    ///
-    /// 停用、额度用完或暂停、限流冷却、凭证异常都不是正常状态，自然跳过
-    /// 限流状态依赖运行态快照，与账号列表页的判断一致
-    async fn normal_accounts(&self) -> Option<Vec<String>> {
-        let deps = &self.runner.deps;
-        let runtime = match deps.runtime.active_rate_limits().await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                warn!(error = %error, "读取账号限流状态失败，跳过本轮降智检测");
-                return None;
-            }
-        };
-        let page_size = PageSize::new(PageSize::MAX).ok()?;
-        let mut ids = Vec::new();
-        for page in 1_u32.. {
-            let query = AccountListQuery {
-                page,
-                page_size,
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: Some(AccountStatus::Normal),
-                // 不排序时存储按 id 升序返回，保证翻页稳定
-                sort: None,
-            };
-            let result = match deps.store.list_accounts(query, runtime.clone()).await {
-                Ok(result) => result,
-                Err(error) => {
-                    warn!(error = %error, "列出降智检测账号失败");
-                    return None;
-                }
-            };
-            let count = result.items.len();
-            ids.extend(result.items.into_iter().map(|item| item.account.id));
-            if count < usize::from(PageSize::MAX) {
-                break;
-            }
-        }
-        Some(ids)
-    }
-
-    /// 给还没有排期的账号按 id 顺序分配首次开测时间，相邻账号错开 `stagger_minutes`
-    ///
-    /// 游标记录最近分配出去的时间，新加入的账号排在队尾，不会和已排好的账号挤在一起
-    async fn assign_slots(
-        &self,
-        accounts: &[String],
-        schedule: &mut HashMap<String, IqProbeScheduleRow>,
-        cursor: Option<DateTime<Utc>>,
-        settings: &IqProbeSettings,
-        now: DateTime<Utc>,
-    ) {
-        let stagger = chrono::Duration::minutes(i64::from(settings.stagger_minutes));
-        let mut cursor = cursor;
-        let mut moved = false;
-        for account_id in accounts {
-            if schedule.contains_key(account_id) {
-                continue;
-            }
-            let slot = cursor.map_or(now, |at| (at + stagger).max(now));
-            let row = IqProbeScheduleRow {
-                account_id: account_id.clone(),
-                next_due_at: slot,
-                recheck_due_at: None,
-                last_started_at: None,
-            };
-            if let Err(error) = self.probes().upsert_schedule(&row).await {
-                warn!(account_id, error = %error, "写入降智检测排期失败");
-                break;
-            }
-            schedule.insert(account_id.clone(), row);
-            cursor = Some(slot);
-            moved = true;
-        }
-        if moved && let Err(error) = self.probes().set_slot_cursor(cursor).await {
-            warn!(error = %error, "更新降智检测排队游标失败");
-        }
-    }
-
-    /// 到期就在后台开一轮；有待复测时只做复测，不叠加定时测试
-    async fn start_due_round(
+    fn start_due_round(
         &self,
         row: &IqProbeScheduleRow,
+        revision: u64,
         settings: &Arc<IqProbeSettings>,
         now: DateTime<Utc>,
     ) {
-        let kind = match row.recheck_due_at {
-            Some(at) if at <= now => IqProbeKind::Recheck,
-            Some(_) => return,
-            None if row.next_due_at <= now => IqProbeKind::Scheduled,
-            None => return,
+        let Some(kind) = row.due(now) else {
+            return;
         };
         let Some(guard) = RunningGuard::acquire(&self.running, &row.account_id) else {
             return;
         };
-        if kind == IqProbeKind::Scheduled {
-            // 下次时间按本次开测时间算，测得慢不推迟后面的轮次
-            let next = IqProbeScheduleRow {
-                next_due_at: now + chrono::Duration::minutes(i64::from(settings.interval_minutes)),
-                last_started_at: Some(now),
-                ..row.clone()
-            };
-            if let Err(error) = self.probes().upsert_schedule(&next).await {
-                // 排期没写进去就不开测，避免下个周期重复开测
-                warn!(account_id = row.account_id, error = %error, "更新降智检测排期失败");
-                return;
-            }
+        let mut row = row.clone();
+        if kind == IqProbeKind::Scheduled && row.pending.is_none() {
+            row.next_due_at = now + chrono::Duration::minutes(i64::from(settings.interval_minutes));
+            row.last_started_at = Some(now);
         }
         let runner = self.runner.clone();
         let settings = Arc::clone(settings);
-        let account_id = row.account_id.clone();
-        tokio::spawn(async move {
+        lock(&self.tasks).spawn(async move {
             let _guard = guard;
-            runner.run_round(account_id, kind, &settings).await;
+            runner.run_round(row, revision, kind, &settings).await;
         });
     }
 }
@@ -311,80 +268,229 @@ impl ScheduledTask for IqProbeTask {
 #[derive(Clone)]
 struct RoundRunner {
     deps: IqProbeWorkerDeps,
-    /// 串行执行熔断计数、停号和落库，避免多个复测同时通过计数后超额停号
-    disable_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RoundRunner {
-    async fn run_round(&self, account_id: String, kind: IqProbeKind, settings: &IqProbeSettings) {
-        let Ok(account) = ProviderAccountId::new(account_id.clone()) else {
-            warn!(account_id, "账号 ID 不合法，跳过降智检测");
+    /// 排期只收集 ID，过载处置保留授权和状态快照，不能拼接不同配置版本
+    async fn normal_accounts<T>(
+        &self,
+        project: impl Fn(AccountRecord) -> T,
+    ) -> Option<(Revision, Vec<T>)> {
+        let runtime = self.deps.runtime.active_rate_limits().await.ok()?;
+        let page_size = PageSize::new(PageSize::MAX).ok()?;
+        let mut accounts = Vec::new();
+        let mut revision = None;
+        for page in 1.. {
+            let query = AccountListQuery {
+                page,
+                page_size,
+                provider_kind: None,
+                group_filter: None,
+                search: None,
+                status: Some(AccountStatus::Normal),
+                sort: None,
+            };
+            let result = self
+                .deps
+                .store
+                .list_accounts(query, runtime.clone())
+                .await
+                .ok()?;
+            if revision.is_some_and(|previous| previous != result.config_revision) {
+                return None;
+            }
+            revision = Some(result.config_revision);
+            let count = result.items.len();
+            accounts.extend(result.items.into_iter().map(|item| project(item.account)));
+            if count < usize::from(PageSize::MAX) {
+                break;
+            }
+        }
+        Some((revision?, accounts))
+    }
+
+    async fn ready(&self, revision: u64, row: &IqProbeScheduleRow) -> bool {
+        let Ok(runtime) = self
+            .deps
+            .runtime
+            .account_rate_limits(std::slice::from_ref(&row.account_id))
+            .await
+        else {
+            return false;
+        };
+        matches!(self.deps.store.load_account(&row.account_id, runtime).await,
+            Ok(Some(item)) if item.projection.status == AccountStatus::Normal)
+            && matches!(self.deps.probes.is_current(revision, row).await, Ok(true))
+    }
+
+    async fn run_round(
+        &self,
+        mut row: IqProbeScheduleRow,
+        revision: u64,
+        kind: IqProbeKind,
+        settings: &IqProbeSettings,
+    ) {
+        let Ok(account) = ProviderAccountId::new(row.account_id.clone()) else {
             return;
         };
-        let id = IqProbeRound::new_id();
-        let started_at = Utc::now();
-        // 一轮内所有题都问，不因前一题不及格提前结束，方便管理员看完整表现
-        let mut questions = Vec::with_capacity(settings.questions.len());
-        for question in &settings.questions {
-            questions.push(self.ask_question(&account, question).await);
-        }
-        let verdicts = questions
-            .iter()
-            .map(|question| question.verdict)
-            .collect::<Vec<_>>();
-        let mut round = IqProbeRound {
-            id,
-            account_id,
-            kind,
-            started_at,
-            finished_at: Utc::now(),
-            outcome: round_outcome(&verdicts),
-            action: IqProbeAction::None,
-            detail: IqProbeRoundDetail { questions },
-        };
-        self.update_schedule(&round, settings).await;
-        if kind == IqProbeKind::Recheck && round.outcome == IqProbeOutcome::Failed {
-            let _lock = self.disable_lock.lock().await;
-            round.action = self.disable_or_hold(&round, settings).await;
-            self.insert_round(&round).await;
+        // 恢复期间账号可能先停用再启用，仅凭当前 enabled 无法识别旧回答
+        let recovery_version = if row.recovery_passes.is_some() {
+            let Ok(Some(record)) = self.deps.store.load_account_record(&account).await else {
+                return;
+            };
+            Some(record.updated_at)
         } else {
-            self.insert_round(&round).await;
+            None
+        };
+        let mut pending = row.pending.take().unwrap_or_else(|| IqProbePending {
+            id: IqProbeRound::new_id(),
+            kind,
+            started_at: Utc::now(),
+            retry_at: Utc::now(),
+            questions: Vec::with_capacity(settings.questions.len()),
+            attempts: Vec::new(),
+        });
+        let mut revisions = self.deps.revisions.clone();
+        for question in settings.questions.iter().skip(pending.questions.len()) {
+            let result = tokio::select! {
+                biased;
+                _ = revisions.wait_for(|current| *current > revision) => return,
+                result = self.ask_question(&account, question, &mut pending.attempts, &row, revision) => result,
+            };
+            let result = match result {
+                Ok(result) => result,
+                Err(Interrupted::Stale) => return,
+                Err(Interrupted::Capacity) => {
+                    // 仅由下次周期捡起，保留原题的答错和过载次数
+                    pending.retry_at = Utc::now();
+                    row.pending = Some(pending);
+                    let command = IqProbeSettlement {
+                        revision,
+                        schedule: &row,
+                        round: None,
+                        protection: None,
+                    };
+                    if let Err(error) = self.deps.probes.settle(command).await {
+                        warn!(account_id = row.account_id, error = %error, "保存降智检测补测进度失败");
+                    }
+                    return;
+                }
+            };
+            let overloaded = result.overloaded;
+            pending.questions.push(result);
+            if overloaded {
+                break;
+            }
+        }
+        let overloaded = pending
+            .questions
+            .last()
+            .is_some_and(|question| question.overloaded);
+        let mut round = IqProbeRound {
+            id: pending.id,
+            account_id: row.account_id.clone(),
+            kind,
+            started_at: pending.started_at,
+            finished_at: Utc::now(),
+            outcome: round_outcome(&pending.questions),
+            action: IqProbeAction::None,
+            detail: IqProbeRoundDetail {
+                questions: pending.questions,
+                ..Default::default()
+            },
+        };
+        let _lock = self.deps.settlement_lock.lock().await;
+        if let Some(version) = recovery_version
+            && !matches!(self.deps.store.load_account_record(&account).await,
+                Ok(Some(record)) if record.updated_at == version)
+        {
+            return;
+        }
+        if !matches!(self.deps.probes.is_current(revision, &row).await, Ok(true)) {
+            return;
+        }
+        if row.failed_once && round.outcome == IqProbeOutcome::Failed {
+            round.action = self.disable_or_hold(&round, settings).await;
+        }
+        let needs_protection = overloaded && row.recovery_passes.is_none();
+        update_schedule(&mut row, &mut round, settings, overloaded);
+        // 保护快照变化时从头复核，持续冲突则只记录未暂停并安排复测
+        for attempt in 0..=2 {
+            let mut protection = None;
+            if needs_protection {
+                if attempt < 2 {
+                    protection = self.check_protection(&row.account_id, revision).await;
+                }
+                row.recovery_passes = protection.as_ref().map(|_| 0);
+                round.detail.recovery_passes = row.recovery_passes;
+                round.detail.pause_action = Some(if protection.is_some() {
+                    IqProbePauseAction::Paused
+                } else {
+                    IqProbePauseAction::Held
+                });
+            }
+            let command = IqProbeSettlement {
+                revision,
+                schedule: &row,
+                round: Some(&round),
+                protection: protection.as_ref(),
+            };
+            match self.deps.probes.settle(command).await {
+                Ok(IqProbeCommit::ProtectionChanged) => continue,
+                Ok(_) => break,
+                Err(error) => {
+                    warn!(account_id = round.account_id, round_id = round.id, error = %error, "写入降智检测结果失败");
+                    break;
+                }
+            }
         }
     }
 
-    /// 定时轮不及格就安排复测；复测结束后清掉待复测，回到原定时节奏
-    ///
-    /// 没测成（出错）不算不及格，不安排复测
-    async fn update_schedule(&self, round: &IqProbeRound, settings: &IqProbeSettings) {
-        let recheck_due_at = match round.kind {
-            IqProbeKind::Scheduled if round.outcome == IqProbeOutcome::Failed => Some(
-                round.finished_at
-                    + chrono::Duration::minutes(i64::from(settings.recheck_delay_minutes)),
-            ),
-            IqProbeKind::Scheduled => return,
-            IqProbeKind::Recheck => None,
-        };
-        let rows = match self.deps.probes.list_schedule().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                warn!(account_id = round.account_id, error = %error, "读取降智检测排期失败");
-                return;
-            }
-        };
-        // 排期已被清空（重新开启检测）时不补写，账号会按新队列重新排
-        let Some(row) = rows
-            .into_iter()
-            .find(|row| row.account_id == round.account_id)
-        else {
-            return;
-        };
-        let row = IqProbeScheduleRow {
-            recheck_due_at,
-            ..row
-        };
-        if let Err(error) = self.deps.probes.upsert_schedule(&row).await {
-            warn!(account_id = round.account_id, error = %error, "更新降智检测复测时间失败");
+    async fn check_protection(&self, id: &str, revision: u64) -> Option<IqProbeProtection> {
+        let (settings, current, _) = self.deps.probes.load_settings().await.ok()??;
+        let paused = self.deps.probes.paused_accounts().await.ok()?;
+        if current != revision
+            || !settings.enabled
+            || paused.len() >= usize::try_from(settings.breaker_threshold).ok()?
+        {
+            return None;
         }
+        let (config, mut accounts) = self.normal_accounts(std::convert::identity).await?;
+        let target = accounts.iter().find(|account| account.id == id)?;
+        let candidates = accounts
+            .iter()
+            .filter(|account| {
+                account.id != id
+                    && account.provider_kind == target.provider_kind
+                    && account.authentication_kind == target.authentication_kind
+                    && account.plan_type == target.plan_type
+                    && !paused.contains(&account.id)
+            })
+            .map(|account| account.id.as_str())
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return None;
+        }
+        // 不能确认替代资格时保留接单，避免保护检查长时间占住串行处置锁
+        let eligible = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.deps.probes.compatible_alternatives(id, &candidates),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        accounts.retain(|account| account.id == id || eligible.contains(&account.id));
+        let snapshot = protection(self.deps.groups.as_ref(), id, &accounts, config, paused).await?;
+        let ids = snapshot.alternatives.keys().cloned().collect::<Vec<_>>();
+        let runtime = self.deps.runtime.account_rate_limits(&ids).await.ok()?;
+        if runtime
+            .cooldown
+            .values()
+            .any(|limit| limit.is_active(std::time::SystemTime::now()))
+        {
+            return None;
+        }
+        Some(snapshot)
     }
 
     /// 复测仍不及格时停用账号；窗口内自动停号已达阈值时熔断，只标红不停号
@@ -408,14 +514,11 @@ impl RoundRunner {
                 return IqProbeAction::None;
             }
         };
-        let (question, answer) = failed_evidence(round);
         if disabled_in_window >= settings.breaker_threshold {
             warn!(
                 account_id = round.account_id,
                 round_id = round.id,
                 disabled_in_window,
-                question,
-                answer,
                 "降智检测复测不及格，熔断生效未停号"
             );
             return IqProbeAction::BreakerHeld;
@@ -440,8 +543,6 @@ impl RoundRunner {
                 warn!(
                     account_id = round.account_id,
                     round_id = round.id,
-                    question,
-                    answer,
                     "降智检测复测不及格，已停用账号"
                 );
                 IqProbeAction::Disabled
@@ -459,56 +560,65 @@ impl RoundRunner {
         }
     }
 
-    async fn insert_round(&self, round: &IqProbeRound) {
-        if let Err(error) = self.deps.probes.insert_round(round).await {
-            warn!(account_id = round.account_id, round_id = round.id, error = %error, "写入降智检测结果失败");
-        }
-    }
-
-    /// 一道题最多问 `max_attempts` 次，每次都是新对话；答对即停，出错不当成答错并停止该题
     async fn ask_question(
         &self,
         account: &ProviderAccountId,
         question: &IqProbeQuestion,
-    ) -> IqProbeQuestionResult {
-        let mut result = IqProbeQuestionResult {
+        attempts: &mut Vec<IqProbeAttempt>,
+        row: &IqProbeScheduleRow,
+        revision: u64,
+    ) -> Result<IqProbeQuestionResult, Interrupted> {
+        let mut answers = attempts.iter().filter(|a| !a.overloaded).count();
+        let mut streak = attempts.iter().rev().take_while(|a| a.overloaded).count();
+        let model = UpstreamModelId::new(question.model.clone());
+        let verdict = loop {
+            if !self.ready(revision, row).await {
+                return Err(Interrupted::Stale);
+            }
+            let attempt = match &model {
+                Ok(model) => self.ask_once(account, model, question).await?,
+                Err(_) => IqProbeAttempt {
+                    overloaded: false,
+                    answer: String::new(),
+                    verdict: IqProbeAttemptVerdict::Error,
+                    error: Some("模型名不合法".to_owned()),
+                    elapsed_ms: 0,
+                },
+            };
+            let verdict = attempt.verdict;
+            let overloaded = attempt.overloaded;
+            attempts.push(attempt);
+            if overloaded {
+                streak += 1;
+                if streak >= 3 {
+                    break IqProbeQuestionVerdict::Error;
+                }
+                tokio::time::sleep(Duration::from_secs(if streak == 1 { 1 } else { 3 })).await;
+                continue;
+            }
+            streak = 0;
+            answers += 1;
+            match verdict {
+                IqProbeAttemptVerdict::Pass if answers == 1 => {
+                    break IqProbeQuestionVerdict::Passed;
+                }
+                IqProbeAttemptVerdict::Pass => break IqProbeQuestionVerdict::PassedAfterRetry,
+                IqProbeAttemptVerdict::Error => break IqProbeQuestionVerdict::Error,
+                IqProbeAttemptVerdict::Fail | IqProbeAttemptVerdict::Unclear => {
+                    if answers >= question.max_attempts as usize {
+                        break IqProbeQuestionVerdict::Failed;
+                    }
+                }
+            }
+        };
+        Ok(IqProbeQuestionResult {
+            overloaded: streak >= 3,
             prompt: question.prompt.clone(),
             model: question.model.clone(),
             reasoning_effort: question.reasoning_effort.clone(),
-            verdict: IqProbeQuestionVerdict::Failed,
-            attempts: Vec::new(),
-        };
-        let Ok(model) = UpstreamModelId::new(question.model.clone()) else {
-            result.verdict = IqProbeQuestionVerdict::Error;
-            result.attempts.push(IqProbeAttempt {
-                answer: String::new(),
-                verdict: IqProbeAttemptVerdict::Error,
-                error: Some("模型名不合法".to_owned()),
-                elapsed_ms: 0,
-            });
-            return result;
-        };
-        for attempt_index in 0..question.max_attempts.max(1) {
-            let attempt = self.ask_once(account, &model, question).await;
-            let verdict = attempt.verdict;
-            result.attempts.push(attempt);
-            match verdict {
-                IqProbeAttemptVerdict::Pass => {
-                    result.verdict = if attempt_index == 0 {
-                        IqProbeQuestionVerdict::Passed
-                    } else {
-                        IqProbeQuestionVerdict::PassedAfterRetry
-                    };
-                    break;
-                }
-                IqProbeAttemptVerdict::Error => {
-                    result.verdict = IqProbeQuestionVerdict::Error;
-                    break;
-                }
-                IqProbeAttemptVerdict::Fail | IqProbeAttemptVerdict::Unclear => {}
-            }
-        }
-        result
+            verdict,
+            attempts: std::mem::take(attempts),
+        })
     }
 
     async fn ask_once(
@@ -516,28 +626,39 @@ impl RoundRunner {
         account: &ProviderAccountId,
         model: &UpstreamModelId,
         question: &IqProbeQuestion,
-    ) -> IqProbeAttempt {
+    ) -> Result<IqProbeAttempt, Interrupted> {
         let started = Instant::now();
         let answer = tokio::time::timeout(
             ATTEMPT_TIMEOUT,
             self.collect_answer(account, model, question),
         )
         .await
-        .unwrap_or_else(|_| Err(format!("超过 {} 秒未完成", ATTEMPT_TIMEOUT.as_secs())));
+        .unwrap_or_else(|_| {
+            Err(AskError::failure(format!(
+                "超过 {} 秒未完成",
+                ATTEMPT_TIMEOUT.as_secs()
+            )))
+        });
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match answer {
-            Ok(answer) => IqProbeAttempt {
+            Ok(answer) => Ok(IqProbeAttempt {
+                overloaded: false,
                 verdict: judge(&answer, &question.pass_keywords, &question.fail_keywords),
                 answer: truncate_chars(&answer, IQ_PROBE_ANSWER_MAX_CHARS),
                 error: None,
                 elapsed_ms,
-            },
-            Err(error) => IqProbeAttempt {
+            }),
+            Err(AskError::Capacity) => Err(Interrupted::Capacity),
+            Err(AskError::Failure {
+                overloaded,
+                summary,
+            }) => Ok(IqProbeAttempt {
+                overloaded,
                 answer: String::new(),
                 verdict: IqProbeAttemptVerdict::Error,
-                error: Some(error),
+                error: Some(summary),
                 elapsed_ms,
-            },
+            }),
         }
     }
 
@@ -547,23 +668,23 @@ impl RoundRunner {
         account: &ProviderAccountId,
         model: &UpstreamModelId,
         question: &IqProbeQuestion,
-    ) -> Result<String, String> {
+    ) -> Result<String, AskError> {
         let options = AccountConnectionTestOptions {
             input_text: Some(question.prompt.clone()),
             reasoning_effort: question.reasoning_effort.clone(),
         };
-        // 用冻结恢复目标而不是连接测试：前者不回写额度头、失败分类等账号状态
-        // 检测本身不应改变账号状态；该目标也不要求账号处于冻结中
         let mut events = self
             .deps
             .accounts
             .test_connection(
-                AccountProbeTarget::FreezeRecovery(account.clone()),
+                AccountProbeTarget::IqProbe(account.clone()),
                 model.clone(),
                 options,
             )
             .await
-            .map_err(|error| truncate_chars(error.message(), ERROR_SUMMARY_CHARS))?;
+            .map_err(|error| {
+                AskError::failure(truncate_chars(error.message(), ERROR_SUMMARY_CHARS))
+            })?;
         let mut answer = String::new();
         let mut completed = false;
         while let Some(event) = events.next().await {
@@ -571,15 +692,42 @@ impl RoundRunner {
                 AccountConnectionTestEvent::Content { text } => answer.push_str(&text),
                 AccountConnectionTestEvent::Completed => completed = true,
                 AccountConnectionTestEvent::Failed {
+                    source,
+                    gateway_error_code,
+                    send_state,
+                    provider_error_code,
+                    provider_error_type,
                     upstream_status,
                     message,
                     ..
                 } => {
+                    if source != AccountProbeErrorSource::Upstream
+                        && send_state == Some(UpstreamSendState::NotSent)
+                        && matches!(
+                            gateway_error_code,
+                            GatewayErrorKind::AccountCapacityUnavailable
+                                | GatewayErrorKind::ConcurrencyQueueFull
+                                | GatewayErrorKind::ConcurrencyQueueTimeout
+                        )
+                    {
+                        return Err(AskError::Capacity);
+                    }
+                    let overloaded = source == AccountProbeErrorSource::Upstream
+                        && super::judge::overloaded(
+                            provider_error_code.as_deref(),
+                            provider_error_type.as_deref(),
+                            upstream_status,
+                            &message,
+                        );
                     let summary = match upstream_status {
                         Some(status) => format!("上游 {status}：{message}"),
                         None => message,
                     };
-                    return Err(truncate_chars(&summary, ERROR_SUMMARY_CHARS));
+                    let summary = truncate_chars(&summary, ERROR_SUMMARY_CHARS);
+                    return Err(AskError::Failure {
+                        overloaded,
+                        summary,
+                    });
                 }
                 AccountConnectionTestEvent::Started { .. }
                 | AccountConnectionTestEvent::Request { .. } => {}
@@ -588,27 +736,28 @@ impl RoundRunner {
         if completed {
             Ok(answer)
         } else {
-            Err("上游未返回完成事件".to_owned())
+            Err(AskError::failure("上游未返回完成事件".to_owned()))
         }
     }
 }
 
-/// 停号日志用的证据：第一道不及格的题和它最后一次回答的开头
-fn failed_evidence(round: &IqProbeRound) -> (String, String) {
-    round
-        .detail
-        .questions
-        .iter()
-        .find(|question| question.verdict == IqProbeQuestionVerdict::Failed)
-        .map(|question| {
-            let answer = question
-                .attempts
-                .last()
-                .map(|attempt| truncate_chars(&attempt.answer, LOG_ANSWER_CHARS))
-                .unwrap_or_default();
-            (question.prompt.clone(), answer)
-        })
-        .unwrap_or_default()
+enum Interrupted {
+    Capacity,
+    Stale,
+}
+
+enum AskError {
+    Capacity,
+    Failure { overloaded: bool, summary: String },
+}
+
+impl AskError {
+    fn failure(summary: String) -> Self {
+        Self::Failure {
+            overloaded: false,
+            summary,
+        }
+    }
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {

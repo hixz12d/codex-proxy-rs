@@ -294,6 +294,74 @@ impl RedisCredentialCooldownRepository {
         Ok(written == 1)
     }
 
+    /// 暂停保护要覆盖整个授权范围，不能只看检测题目的型号
+    /// 模型索引只收录限流期限，模型拒绝冷却没有索引，仅在新增暂停前扫描一次，调用方限制总等待时间
+    pub(crate) async fn without_scoped_cooldowns(
+        &self,
+        accounts: Vec<(String, i64)>,
+    ) -> StoreResult<std::collections::BTreeSet<String>> {
+        let mut eligible = BTreeMap::new();
+        for (id, revision) in accounts {
+            let fingerprint = resource_fingerprint("credential cooldown", &id)?;
+            eligible.insert(fingerprint, (id, revision));
+        }
+        let prefix = format!("{}:account:", self.namespace);
+        // 只匹配 `scoped_key` 的模型作用域，避开同前缀的 `:cooldown:models` 索引
+        let pattern = format!("{prefix}*:cooldown:model:*");
+        let mut connection = self.connection.clone();
+        let mut cursor = 0_u64;
+        while !eligible.is_empty() {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(512)
+                .query_async(&mut connection)
+                .await
+                .map_err(|source| redis_unavailable("list model cooldowns", source))?;
+            for key in &keys {
+                let Some((fingerprint, _)) = key
+                    .strip_prefix(&prefix)
+                    .and_then(|suffix| suffix.split_once(":cooldown:"))
+                else {
+                    continue;
+                };
+                let Some(&(_, expected)) = eligible.get(fingerprint) else {
+                    continue;
+                };
+                // 常规读取脚本会清理过期键，这里只读，与选号相同按版本和 `until_ms` 判定
+                let fields: (Option<String>, Option<String>) = redis::cmd("HMGET")
+                    .arg(key)
+                    .arg("revision")
+                    .arg("until_ms")
+                    .query_async(&mut connection)
+                    .await
+                    .map_err(|source| redis_unavailable("read model cooldown", source))?;
+                match fields {
+                    (Some(revision), Some(until_ms)) => {
+                        let revision = revision.parse::<i64>().map_err(|source| {
+                            invalid("cached cooldown revision is invalid").with_source(source)
+                        })?;
+                        let until_ms = until_ms.parse::<i64>().map_err(|source| {
+                            invalid("cached cooldown expiry is invalid").with_source(source)
+                        })?;
+                        if revision == expected && until_ms > Utc::now().timestamp_millis() {
+                            eligible.remove(fingerprint);
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return Err(invalid("incomplete model cooldown")),
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(eligible.into_values().map(|(id, _)| id).collect())
+    }
+
     /// 保留每条命令的错误，脚本失效时只补发尚未执行的 NOSCRIPT 项
     pub(super) async fn read_script_batch(
         &self,

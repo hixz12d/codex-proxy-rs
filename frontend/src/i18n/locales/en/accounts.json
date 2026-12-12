@@ -743,19 +743,26 @@
         "passed": "Passed",
         "passedAfterRetry": "Passed after retry",
         "failed": "Failed",
-        "error": "Not tested"
+        "error": "Not tested",
+        "overloaded": "Persistent overload"
       },
       "actions": {
         "none": "None",
         "disabled": "Disabled",
-        "breakerHeld": "Held by breaker"
+        "breakerHeld": "Held by breaker",
+        "paused": "Paused for overload",
+        "held": "Protected, not paused",
+        "kept": "Still paused",
+        "resumed": "Overload pause lifted"
       },
       "attemptVerdicts": {
         "pass": "Correct",
         "fail": "Wrong",
         "unclear": "Unclear",
-        "error": "Error"
-      }
+        "error": "Error",
+        "overloaded": "Overloaded"
+      },
+      "currentPause": "Overload pause · {count}/2 passed"
     },
     "page": {
       "description": "Manage the account pool and monitor availability, quota, and usage",
