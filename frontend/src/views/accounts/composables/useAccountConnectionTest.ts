@@ -107,7 +107,9 @@ export function connectionTestFailureText(event: AccountConnectionTestFailureEve
 }
 
 function connectionTestFailureLabel(event: AccountConnectionTestFailureEvent) {
-  return event.source ? CONNECTION_TEST_SOURCE_LABEL[event.source] || '测试失败' : '测试失败'
+  return event.source
+    ? CONNECTION_TEST_SOURCE_LABEL[event.source] || '测试失败'
+    : '测试失败'
 }
 
 function connectionTestFailureDiagnostics(event: AccountConnectionTestFailureEvent) {
@@ -267,7 +269,9 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
       return
     }
     connectionTestLogs.value = connectionTestLogs.value.map((item, itemIndex) =>
-      itemIndex === index ? { ...next, time: item.time } : item,
+      itemIndex === index
+        ? { ...next, time: item.time }
+        : item,
     )
   }
 
@@ -451,7 +455,10 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
     connectionTestFinishedAt.value = ''
     appendConnectionTestLog('准备发送测试请求', 'info')
     testingConnections.add(account.id)
-    const run: ConnectionTestRun = { accountId: account.id, controller: new AbortController() }
+    const run: ConnectionTestRun = {
+      accountId: account.id,
+      controller: new AbortController(),
+    }
     connectionTestRun = run
     try {
       await withMinimumDuration(() => streamAccountConnectionTests(
@@ -490,7 +497,10 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
     }
   }
 
-  watch([showConnectionTestModal, () => testingAccount.value?.id], ([open]) => {
+  watch([
+    showConnectionTestModal,
+    () => testingAccount.value?.id,
+  ], ([open]) => {
     modelsRequest.invalidate({ resetLoading: open })
     if (!open) {
       abortConnectionTest()

@@ -53,7 +53,9 @@ const STATUS_VIEW: Record<CompareCardStatus, { label: string, type: 'default' | 
 
 function elapsedText(card: CompareCard) {
   const ms = cardElapsedMs(card)
-  return ms === null ? '-' : `${(ms / 1000).toFixed(1)}s`
+  return ms === null
+    ? '-'
+    : `${(ms / 1000).toFixed(1)}s`
 }
 
 function cardMeta(card: CompareCard) {
