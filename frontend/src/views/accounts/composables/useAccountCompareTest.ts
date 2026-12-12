@@ -182,7 +182,9 @@ export function useAccountCompareTest(options: {
 
   function failCard(card: CompareCard, run: CompareRun, text: string, detail?: Record<string, unknown>) {
     card.failureText = text
-    card.failureDetail = detail ? JSON.stringify(detail, null, 2) : ''
+    card.failureDetail = detail
+      ? JSON.stringify(detail, null, 2)
+      : ''
     finishCard(card, 'error', run)
   }
 
@@ -234,7 +236,9 @@ export function useAccountCompareTest(options: {
     for (const card of cards.value) {
       if (!accountIds.has(card.account.id))
         continue
-      Object.assign(card, emptyCard(card.account), { params: { ...params } })
+      Object.assign(card, emptyCard(card.account), {
+        params: { ...params },
+      })
     }
   }
 
@@ -269,7 +273,10 @@ export function useAccountCompareTest(options: {
           inputText: params.inputText,
           reasoningEffort: connectionTestReasoningEffort(params.reasoning),
         },
-        { signal: run.controller.signal, onEvent: event => handleEvent(run, event) },
+        {
+          signal: run.controller.signal,
+          onEvent: event => handleEvent(run, event),
+        },
       )
       settleRun(run, 'error', '连接中断，结果未返回')
     }

@@ -67,7 +67,7 @@ const {
   handleSortChange,
 } = useAccountsQuery()
 
-const { roundsByAccount: iqProbeRounds } = useIqProbeRounds(accounts)
+const { resultsByAccount: iqProbeResults } = useIqProbeRounds(accounts)
 
 const {
   groups,
@@ -358,7 +358,7 @@ const {
 
             <template #iqProbe="{ row }">
               <div class="flex w-full justify-center">
-                <AccountIqProbeCell :rounds="iqProbeRounds?.get(row.id) ?? null" />
+                <AccountIqProbeCell :result="iqProbeResults?.get(row.id) ?? null" />
               </div>
             </template>
 

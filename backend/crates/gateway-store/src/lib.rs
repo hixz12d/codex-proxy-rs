@@ -33,6 +33,7 @@ mod admin_adapter;
 mod bundle;
 mod config;
 mod error;
+mod iq_probe_pause;
 mod lease_renewal;
 mod value;
 mod workers;

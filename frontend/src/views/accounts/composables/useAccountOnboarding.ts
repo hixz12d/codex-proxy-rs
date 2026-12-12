@@ -63,7 +63,9 @@ export function useAccountOnboarding(options: {
     await creatingAccountAction.run(async () => {
       const form = createForm.value
       const settings = accountImportSettings(form)
-      const randomPool = form.proxyMode === 'random' ? await loadRandomProxyPool() : undefined
+      const randomPool = form.proxyMode === 'random'
+        ? await loadRandomProxyPool()
+        : undefined
       const outboundProxyId = () => randomPool
         ? pickRandomProxy(randomPool)
         : form.proxyMode === 'proxy'

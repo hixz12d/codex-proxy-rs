@@ -161,6 +161,7 @@ async fn initialize_inner(
     public_services.register_settings(&settings)?;
     public_services.register_accounts(&accounts)?;
     public_services.register_usage_data(&usage_data)?;
+    let iq_probe = Arc::new(iq_probe::DefaultIqProbeService::new(store.iq_probe()));
     let services = AdminServices {
         peer_link: Arc::new(use_case::peer_link::DefaultPeerLinkService::new(
             store.client_keys(),
@@ -223,7 +224,7 @@ async fn initialize_inner(
         _plugin_accounts: plugin_accounts,
         import_tasks,
         backups,
-        iq_probe: Arc::new(iq_probe::DefaultIqProbeService::new(store.iq_probe())),
+        iq_probe: iq_probe.clone(),
     };
     let freeze_recovery =
         freeze_recovery::FreezeRecoveryTask::new(freeze_recovery::FreezeRecoveryDeps {
@@ -237,6 +238,9 @@ async fn initialize_inner(
             accounts: Arc::clone(&accounts),
             store: store.accounts(),
             runtime: store.account_runtime(),
+            groups: store.account_groups(),
+            revisions: iq_probe.revisions(),
+            settlement_lock: Arc::clone(&iq_probe.settlement_lock),
             probes,
         })
     });

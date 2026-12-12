@@ -159,7 +159,7 @@ fn check_keywords(label: &str, keywords: &[String], min: usize) -> Result<(), St
     Ok(())
 }
 
-/// 轮次类型：按节奏的定时测试或不及格后的复测
+/// 展示用的轮次类型，复测不代表上一轮不及格
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IqProbeKind {
@@ -296,12 +296,42 @@ impl IqProbeRound {
 #[serde(rename_all = "camelCase")]
 pub struct IqProbeRoundDetail {
     pub questions: Vec<IqProbeQuestionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_action: Option<IqProbePauseAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_passes: Option<u8>,
+}
+
+/// 记录轮次结束时的实际处置，不用于推断当前状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IqProbePauseAction {
+    Paused,
+    Held,
+    Kept,
+    Resumed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IqProbePausedAccount {
+    pub account_id: String,
+    pub recovery_passes: u8,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IqProbeRoundsView {
+    pub items: Vec<IqProbeRound>,
+    pub paused_accounts: Vec<IqProbePausedAccount>,
 }
 
 /// 单道题的题面快照与每次提问记录
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IqProbeQuestionResult {
+    #[serde(default)]
+    pub overloaded: bool,
     pub prompt: String,
     pub model: String,
     pub reasoning_effort: Option<String>,
@@ -313,6 +343,8 @@ pub struct IqProbeQuestionResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IqProbeAttempt {
+    #[serde(default)]
+    pub overloaded: bool,
     pub answer: String,
     pub verdict: IqProbeAttemptVerdict,
     /// 没拿到回答时的原因摘要，含上游状态码
@@ -320,14 +352,44 @@ pub struct IqProbeAttempt {
     pub elapsed_ms: u64,
 }
 
-/// 账号排期；`recheck_due_at` 有值时优先复测
+/// 等待容量的未完成轮次，当前题的尝试与已完成的题分开保存
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IqProbePending {
+    pub id: String,
+    pub kind: IqProbeKind,
+    pub started_at: DateTime<Utc>,
+    pub retry_at: DateTime<Utc>,
+    pub questions: Vec<IqProbeQuestionResult>,
+    pub attempts: Vec<IqProbeAttempt>,
+}
+
+/// 账号排期，依次优先接续未发出的题、复测、定时检测
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IqProbeScheduleRow {
     pub account_id: String,
+    pub account_created_at: DateTime<Utc>,
+    pub version: i64,
     pub next_due_at: DateTime<Utc>,
     pub recheck_due_at: Option<DateTime<Utc>>,
     pub last_started_at: Option<DateTime<Utc>>,
+    pub failed_once: bool,
+    pub recovery_passes: Option<u8>,
+    pub overload_streak: u32,
+    pub pending: Option<IqProbePending>,
+}
+
+impl IqProbeScheduleRow {
+    #[must_use]
+    pub fn due(&self, now: DateTime<Utc>) -> Option<IqProbeKind> {
+        if let Some(pending) = &self.pending {
+            return (pending.retry_at <= now).then_some(pending.kind);
+        }
+        if let Some(at) = self.recheck_due_at {
+            return (at <= now).then_some(IqProbeKind::Recheck);
+        }
+        (self.next_due_at <= now).then_some(IqProbeKind::Scheduled)
+    }
 }
 
 /// 熔断状态：窗口内自动停号数达到阈值时只标红不停号

@@ -3,6 +3,7 @@
 //! 定时考试与停号由 `worker` 执行，回答判定在 `judge`
 
 pub(crate) mod judge;
+mod recovery;
 pub(crate) mod worker;
 
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use chrono::{Duration, Utc};
 
 use crate::model::iq_probe::{
     IQ_PROBE_BREAKER_WINDOW_MINUTES, IQ_PROBE_MAX_ROUND_ACCOUNTS,
-    IQ_PROBE_RECENT_ROUNDS_PER_ACCOUNT, IqProbeAction, IqProbeRound, IqProbeSettings,
+    IQ_PROBE_RECENT_ROUNDS_PER_ACCOUNT, IqProbeAction, IqProbeRoundsView, IqProbeSettings,
     IqProbeSettingsView, IqProbeStatus,
 };
 use crate::model::{AdminError, AdminErrorKind, MutationContext};
@@ -34,19 +35,29 @@ pub trait IqProbeService: Send + Sync {
     ) -> Result<IqProbeSettingsView, AdminError>;
 
     /// 每个账号最近 24 轮，新的在前；最多 200 个账号
-    async fn recent_rounds(&self, account_ids: &[String]) -> Result<Vec<IqProbeRound>, AdminError>;
+    async fn recent_rounds(&self, account_ids: &[String]) -> Result<IqProbeRoundsView, AdminError>;
 
     async fn status(&self) -> Result<IqProbeStatus, AdminError>;
 }
 
 pub(crate) struct DefaultIqProbeService {
     store: Option<Arc<dyn IqProbeStore>>,
+    revisions: tokio::sync::watch::Sender<u64>,
+    pub(crate) settlement_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DefaultIqProbeService {
     /// 存储未挂载时所有操作返回不可用，只在不含 fork 表的测试组装中出现
     pub(crate) fn new(store: Option<Arc<dyn IqProbeStore>>) -> Self {
-        Self { store }
+        Self {
+            store,
+            revisions: tokio::sync::watch::Sender::new(0),
+            settlement_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn revisions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revisions.subscribe()
     }
 
     fn store(&self) -> Result<&dyn IqProbeStore, AdminError> {
@@ -103,16 +114,15 @@ impl IqProbeService for DefaultIqProbeService {
         let settings = settings.normalized();
         settings.validate().map_err(AdminError::invalid)?;
         let store = self.store()?;
-        let (previous, _) = self.load().await?;
+        // 停用与回执分两次提交，避免在两者之间保存设置使回执过期
+        let guard = self.settlement_lock.lock().await;
         let revision = store
             .save_settings(&settings, revision)
             .await
             .map_err(map_store_error)?;
-        if settings.enabled && !previous.enabled {
-            // 重新开启时旧排期已过时，清空后按账号顺序重新错开
-            store.clear_schedule().await.map_err(map_store_error)?;
-            store.set_slot_cursor(None).await.map_err(map_store_error)?;
-        }
+        // 等位期间也要响应关闭与换题，避免旧任务取得空位后继续发题
+        self.revisions.send_replace(revision);
+        drop(guard);
         tracing::info!(
             request_id = %context.request_id,
             enabled = settings.enabled,
@@ -127,14 +137,14 @@ impl IqProbeService for DefaultIqProbeService {
         })
     }
 
-    async fn recent_rounds(&self, account_ids: &[String]) -> Result<Vec<IqProbeRound>, AdminError> {
+    async fn recent_rounds(&self, account_ids: &[String]) -> Result<IqProbeRoundsView, AdminError> {
         if account_ids.len() > IQ_PROBE_MAX_ROUND_ACCOUNTS {
             return Err(AdminError::invalid(format!(
                 "一次最多查询 {IQ_PROBE_MAX_ROUND_ACCOUNTS} 个账号"
             )));
         }
         if account_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(IqProbeRoundsView::default());
         }
         self.store()?
             .list_recent_rounds(account_ids, IQ_PROBE_RECENT_ROUNDS_PER_ACCOUNT)
@@ -152,9 +162,10 @@ fn map_store_error(error: AdminStoreError) -> AdminError {
     let (kind, message) = match error.kind() {
         AdminStoreErrorKind::StaleRevision
         | AdminStoreErrorKind::DuplicateName
-        | AdminStoreErrorKind::Conflict => {
-            (AdminErrorKind::Conflict, "降智检测设置已被修改，请刷新后重试")
-        }
+        | AdminStoreErrorKind::Conflict => (
+            AdminErrorKind::Conflict,
+            "降智检测设置已被修改，请刷新后重试",
+        ),
         AdminStoreErrorKind::Invalid | AdminStoreErrorKind::NotFound => {
             (AdminErrorKind::Invalid, "降智检测数据不合法")
         }

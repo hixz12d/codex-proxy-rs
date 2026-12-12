@@ -92,7 +92,9 @@ export async function streamAccountConnectionTests(
     buffer = buffer.replace(/\r\n?/g, '\n')
     const blocks = buffer.split('\n\n')
     // 最后一段可能还没收完，留到下次再解析
-    buffer = final ? '' : blocks.pop() ?? ''
+    buffer = final
+      ? ''
+      : blocks.pop() ?? ''
     for (const block of blocks) {
       const event = parseConnectionTestBlock(block)
       if (event)

@@ -1,3 +1,15 @@
+export { streamAccountConnectionTests } from './connection-test'
+
+export type {
+  AccountConnectionTestEvent,
+  AccountConnectionTestFailureEvent,
+  AccountConnectionTestFailureSource,
+  AccountConnectionTestParam,
+  AccountConnectionTestReasoningEffort,
+  AccountConnectionTestRequestPayload,
+  AccountConnectionTestSendState,
+} from './connection-test'
+
 export {
   completeAccountOAuth,
   createAccountImportTask,
@@ -82,18 +94,6 @@ export type {
   AccountQuotaForecastResponse,
   AccountQuotaResponse,
 } from './quota'
-
-export { streamAccountConnectionTests } from './connection-test'
-
-export type {
-  AccountConnectionTestEvent,
-  AccountConnectionTestFailureEvent,
-  AccountConnectionTestFailureSource,
-  AccountConnectionTestParam,
-  AccountConnectionTestReasoningEffort,
-  AccountConnectionTestRequestPayload,
-  AccountConnectionTestSendState,
-} from './connection-test'
 
 export {
   consumeAccountResetCredit,

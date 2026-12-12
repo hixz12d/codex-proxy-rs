@@ -160,8 +160,16 @@ async fn connect(
         cooldowns.as_ref().clone(),
         credential_leases.clone(),
     ));
+    let iq_probe = Arc::new(postgres::PgIqProbeStore::new(
+        pool.clone(),
+        cooldowns.clone(),
+    ));
+    if !read_only {
+        iq_probe.hydrate().await?;
+    }
     let provider_leases = Arc::new(redis::RedisProviderLeaseCoordinator::new(
         credential_leases.clone(),
+        Arc::clone(&iq_probe.pauses),
     ));
     let provider_session_affinity: Arc<
         dyn gateway_core::provider_ports::ProviderSessionAffinityPort,
@@ -233,7 +241,7 @@ async fn connect(
         plugins,
         usage_data,
     )
-    .with_iq_probe(Arc::new(postgres::PgIqProbeStore { pool: pool.clone() }));
+    .with_iq_probe(iq_probe);
 
     let execution_repository = Arc::new(postgres::PgExecutionStore::new(pool.clone()));
     let (execution, execution_writer) =

@@ -5,14 +5,17 @@ use crate::{credential::quota::CandidateQuota, transport::unsent};
 use gateway_core::{
     account::{
         AccountCandidate, AccountSelectionContext, AccountStatus, CredentialRevision,
-        ProviderAccountId,
+        ProviderAccount, ProviderAccountId,
     },
     engine::AttemptContext,
     error::{ProviderError, ProviderErrorKind as Kind},
     provider_ports::{ProviderConcurrencyPool, ProviderCooldownScope},
     routing::UpstreamModelId,
 };
-use std::{collections::BTreeMap, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::SystemTime,
+};
 
 pub(super) enum Project {
     Catalog(String),
@@ -28,6 +31,37 @@ pub(super) struct CandidatePool {
 }
 
 impl AntigravityProvider {
+    pub(super) async fn active_cooldowns(
+        &self,
+        accounts: &[ProviderAccount],
+        ids: &[ProviderAccountId],
+        model: &UpstreamModelId,
+    ) -> Result<BTreeSet<ProviderAccountId>, ProviderError> {
+        let mut excluded = BTreeSet::new();
+        let scope = ProviderCooldownScope::upstream_model(model.clone());
+        let (account_cooldowns, model_cooldowns) = tokio::join!(
+            self.cooldowns.read_many(ids),
+            self.cooldowns.read_scoped_many(ids, &scope)
+        );
+        let now = SystemTime::now();
+        for ((account, local), model_cooldown) in
+            accounts.iter().zip(account_cooldowns).zip(model_cooldowns)
+        {
+            let revision = account.revision();
+            let local = local.map_err(super::unavailable)?;
+            let model_cooldown = model_cooldown.map_err(super::unavailable)?;
+            if local.is_some_and(|cooldown| {
+                cooldown.credential_revision() == revision
+                    && cooldown.scheduling_state().is_active(now)
+            }) || model_cooldown.is_some_and(|cooldown| {
+                cooldown.credential_revision() == revision && cooldown.until() > now
+            }) {
+                excluded.insert(account.id().clone());
+            }
+        }
+        Ok(excluded)
+    }
+
     pub(super) async fn load_candidates(
         &self,
         model: &UpstreamModelId,
@@ -77,8 +111,8 @@ impl AntigravityProvider {
             .collect();
         let mut quotas = match self.quota.scheduling(&accounts, model.as_str()).await {
             Ok(quotas) => quotas,
-            // 固定探测绕过额度门槛，读取不到套餐快照也应能继续
-            Err(_) if diagnostic => BTreeMap::new(),
+            // 手动诊断与冻结恢复不依赖额度快照
+            Err(_) if diagnostic && !ctx.account_eligibility().is_iq_probe() => BTreeMap::new(),
             Err(error) => return Err(super::unavailable(error)),
         };
         let scheduling = self
@@ -92,28 +126,8 @@ impl AntigravityProvider {
             .await
             .map_err(super::unavailable)?;
         let mut excluded = ctx.excluded_accounts().clone();
-        if ctx.account_scope().is_some() {
-            let scope = ProviderCooldownScope::upstream_model(model.clone());
-            let (account_cooldowns, model_cooldowns) = tokio::join!(
-                self.cooldowns.read_many(&ids),
-                self.cooldowns.read_scoped_many(&ids, &scope)
-            );
-            let now = SystemTime::now();
-            for ((account, local), model_cooldown) in
-                accounts.iter().zip(account_cooldowns).zip(model_cooldowns)
-            {
-                let revision = account.revision();
-                let local = local.map_err(super::unavailable)?;
-                let model_cooldown = model_cooldown.map_err(super::unavailable)?;
-                if local.is_some_and(|cooldown| {
-                    cooldown.credential_revision() == revision
-                        && cooldown.scheduling_state().is_active(now)
-                }) || model_cooldown.is_some_and(|cooldown| {
-                    cooldown.credential_revision() == revision && cooldown.until() > now
-                }) {
-                    excluded.insert(account.id().clone());
-                }
-            }
+        if ctx.account_scope().is_some() || ctx.account_eligibility().is_iq_probe() {
+            excluded.extend(self.active_cooldowns(&accounts, &ids, model).await?);
         }
         let now = SystemTime::now();
         let mut candidates = Vec::new();
@@ -123,11 +137,17 @@ impl AntigravityProvider {
                 .get(account.id())
                 .is_none_or(|(revision, _)| *revision != account.revision())
                 || (!diagnostic && !account.model_access().allows(model.as_str()))
+                || (!diagnostic && self.leases.is_account_paused(account.id()))
+                || !ctx
+                    .account_eligibility()
+                    .allows_probe_target(&account, Some(model.as_str()))
                 || ctx.excludes_proxy(account.outbound_proxy())
             {
                 continue;
             }
-            let quota = quotas.get_mut(account.id()).filter(|_| !diagnostic);
+            let quota = quotas
+                .get_mut(account.id())
+                .filter(|_| !diagnostic || ctx.account_eligibility().is_iq_probe());
             if quota.as_ref().is_some_and(|q| q.exhausted) {
                 model_exhausted |= !excluded.contains(account.id())
                     && matches!(

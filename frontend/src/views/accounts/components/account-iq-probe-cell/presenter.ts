@@ -1,4 +1,4 @@
-import type { IqProbeAction, IqProbeAttemptVerdict, IqProbeKind, IqProbeOutcome, IqProbeRound } from '@/api/modules/iq-probe'
+import type { IqProbeAction, IqProbeAttemptVerdict, IqProbeKind, IqProbeOutcome, IqProbePauseAction, IqProbeRound } from '@/api/modules/iq-probe'
 import { computed } from 'vue'
 import { t } from '@/i18n'
 import { numberLocale } from '@/utils/format'
@@ -12,7 +12,12 @@ interface IqProbeOutcomeMeta {
   badgeClass: string
 }
 
-export const iqProbeOutcomeMeta = computed<Record<IqProbeOutcome, IqProbeOutcomeMeta>>(() => ({
+export const iqProbeOutcomeMeta = computed<Record<IqProbeOutcome | 'overloaded', IqProbeOutcomeMeta>>(() => ({
+  overloaded: {
+    label: t('accounts.iqProbe.outcomes.overloaded'),
+    cellClass: 'bg-z-purple-solid',
+    badgeClass: 'bg-z-purple-container text-z-purple-on-container',
+  },
   passed: {
     label: t('accounts.iqProbe.outcomes.passed'),
     cellClass: 'bg-z-success',
@@ -50,13 +55,41 @@ export const iqProbeKindLabels = computed<Record<IqProbeKind, string>>(() => ({
   recheck: t('accounts.iqProbe.kinds.recheck'),
 }))
 
-export const iqProbeActionLabels = computed<Record<IqProbeAction, string>>(() => ({
+const iqProbeActionLabels = computed<Record<IqProbeAction | IqProbePauseAction, string>>(() => ({
   none: t('accounts.iqProbe.actions.none'),
   disabled: t('accounts.iqProbe.actions.disabled'),
   breaker_held: t('accounts.iqProbe.actions.breakerHeld'),
+  paused: t('accounts.iqProbe.actions.paused'),
+  held: t('accounts.iqProbe.actions.held'),
+  kept: t('accounts.iqProbe.actions.kept'),
+  resumed: t('accounts.iqProbe.actions.resumed'),
 }))
 
-export const iqProbeAttemptVerdictMeta = computed<Record<IqProbeAttemptVerdict, { label: string, textClass: string }>>(() => ({
+export function iqProbeRoundAction(round: IqProbeRound) {
+  const { pauseAction, recoveryPasses } = round.detail
+  const labels = iqProbeActionLabels.value
+  if (!pauseAction)
+    return labels[round.action]
+  const progress = recoveryPasses == null
+    ? ''
+    : ` ${recoveryPasses}/2`
+  const pause = `${labels[pauseAction]}${progress}`
+  return round.action === 'none'
+    ? pause
+    : `${labels[round.action]} · ${pause}`
+}
+
+export function iqProbeRoundOutcome(round: IqProbeRound) {
+  return round.detail.questions.some(question => question.overloaded)
+    ? iqProbeOutcomeMeta.value.overloaded
+    : iqProbeOutcomeMeta.value[round.outcome]
+}
+
+export const iqProbeAttemptVerdictMeta = computed<Record<IqProbeAttemptVerdict | 'overloaded', { label: string, textClass: string }>>(() => ({
+  overloaded: {
+    label: t('accounts.iqProbe.attemptVerdicts.overloaded'),
+    textClass: 'text-z-purple-text',
+  },
   pass: {
     label: t('accounts.iqProbe.attemptVerdicts.pass'),
     textClass: 'text-z-success-text',
@@ -104,8 +137,8 @@ export function iqProbeRoundLabel(round: IqProbeRound) {
   return t('accounts.iqProbe.roundLabel', {
     time: formatIqProbeTime(round.startedAt),
     kind: iqProbeKindLabels.value[round.kind],
-    outcome: iqProbeOutcomeMeta.value[round.outcome].label,
-    action: iqProbeActionLabels.value[round.action],
+    outcome: iqProbeRoundOutcome(round).label,
+    action: iqProbeRoundAction(round),
   })
 }
 

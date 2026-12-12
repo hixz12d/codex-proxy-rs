@@ -90,13 +90,19 @@ impl AntigravityProvider {
         search: bool,
         method: &'static str,
     ) -> Result<SelectedAccount, SelectionError> {
+        let eligibility = ctx.account_eligibility();
+        let paused = |account: &ProviderAccount| {
+            !ctx.is_diagnostic_required_account() && self.leases.is_account_paused(account.id())
+        };
+        let (queue, priority) = eligibility.capacity_queue(queue);
         let mut waiting = CapacityWait::new(
             &self.waiting,
             queue,
             ctx.deadline().at(),
             ctx.concurrency_wait_budget(),
         )
-        .with_periodic_recheck(ctx.required_account().is_none());
+        .with_periodic_recheck(ctx.required_account().is_none())
+        .with_priority(priority);
         'refresh: loop {
             if ctx.cancellation().is_cancelled() {
                 return Err(unsent(Kind::Cancelled).into());
@@ -209,6 +215,13 @@ impl AntigravityProvider {
                 };
                 let candidate = choice.candidate();
                 let account = &candidate.account;
+                if paused(account) {
+                    continue 'refresh;
+                }
+                if !waiting.can_try(account.id()) {
+                    selection.busy_accounts.insert(account.id().clone());
+                    continue;
+                }
                 let acquire = ProviderSchedulingLeaseRequest::new(
                     self.kind.clone(),
                     account.id().clone(),
@@ -220,11 +233,21 @@ impl AntigravityProvider {
                 .with_cancellation(ctx.cancellation().clone());
                 match self
                     .leases
-                    .try_acquire(ProviderLeaseRequest::Scheduling(acquire))
+                    .try_acquire_for_selection(
+                        ProviderLeaseRequest::Scheduling(acquire),
+                        eligibility.is_iq_probe(),
+                    )
                     .await
                     .map_err(super::unavailable)?
                 {
                     ProviderLeaseAcquisition::Acquired(lease) => {
+                        if paused(account)
+                            || (waiting.queued_key() == Some(account.id())
+                                && !waiting.can_try(account.id()))
+                        {
+                            lease.release().await.map_err(super::unavailable)?;
+                            continue 'refresh;
+                        }
                         let (_, project) = projects
                             .remove(account.id())
                             .ok_or_else(|| unsent(Kind::NoEligibleAccount))?;
@@ -240,6 +263,24 @@ impl AntigravityProvider {
                                 .account_state_owner()
                                 .is_some_and(|owner| !owner.matches(&self.kind, account.id()));
                         let (current, material) = self.load_selected(account, ctx).await?;
+                        if paused(&current) {
+                            lease.release().await.map_err(super::unavailable)?;
+                            continue 'refresh;
+                        }
+                        if eligibility.is_iq_probe()
+                            && (!eligibility.allows_probe_target(&current, Some(model.as_str()))
+                                || !self
+                                    .active_cooldowns(
+                                        std::slice::from_ref(&current),
+                                        std::slice::from_ref(current.id()),
+                                        model,
+                                    )
+                                    .await?
+                                    .is_empty())
+                        {
+                            lease.release().await.map_err(super::unavailable)?;
+                            return Err(unsent(Kind::NoEligibleAccount).into());
+                        }
                         let mut snapshot = AccountHistorySnapshot::from_account(&current);
                         if let Some(quota) = quotas.remove(account.id()) {
                             snapshot.plan_type_display_snapshot = resolve_observed_plan(
@@ -282,6 +323,10 @@ impl AntigravityProvider {
                             tokio::task::yield_now().await;
                             continue 'refresh;
                         }
+                        if paused(&current) {
+                            lease.release().await.map_err(super::unavailable)?;
+                            continue 'refresh;
+                        }
                         return Ok(SelectedAccount {
                             account: current,
                             snapshot,
@@ -312,7 +357,7 @@ impl AntigravityProvider {
             if keys.is_empty() {
                 return Err(unsent(Kind::NoEligibleAccount).into());
             }
-            if queue.max_waiting == 0 || ctx.is_diagnostic_required_account() {
+            if queue.max_waiting == 0 {
                 let mut error = unsent(Kind::AccountCapacityUnavailable);
                 if let Some(delay) = retry_after {
                     error = error.with_retry_after(delay);

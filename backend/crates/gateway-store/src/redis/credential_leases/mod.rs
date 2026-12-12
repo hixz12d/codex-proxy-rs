@@ -610,6 +610,7 @@ impl RedisCredentialLeaseRepository {
 
 /// Store-owned 的通用 Provider lease 能力；具体 Provider 不感知 Redis
 pub(crate) struct RedisProviderLeaseCoordinator {
+    pauses: std::sync::Arc<crate::iq_probe_pause::IqProbePauses>,
     repository: RedisCredentialLeaseRepository,
     process_id: String,
     sequence: AtomicU64,
@@ -618,8 +619,12 @@ pub(crate) struct RedisProviderLeaseCoordinator {
 
 impl RedisProviderLeaseCoordinator {
     #[must_use]
-    pub(crate) fn new(repository: RedisCredentialLeaseRepository) -> Self {
+    pub(crate) fn new(
+        repository: RedisCredentialLeaseRepository,
+        pauses: std::sync::Arc<crate::iq_probe_pause::IqProbePauses>,
+    ) -> Self {
         Self {
+            pauses,
             repository,
             process_id: format!("gateway_{}", Uuid::now_v7().simple()),
             sequence: AtomicU64::new(0),
@@ -767,6 +772,29 @@ impl RedisProviderLeaseCoordinator {
 }
 
 impl ProviderLeasePort for RedisProviderLeaseCoordinator {
+    fn try_acquire_probe(
+        self: std::sync::Arc<Self>,
+        request: ProviderLeaseRequest,
+    ) -> futures::future::BoxFuture<'static, Result<ProviderLeaseAcquisition, ProviderStoreError>>
+    {
+        // 申请一旦发出，即使检测被撤销也等待 Redis 回执，让原有 guard 释放占位
+        Box::pin(async move {
+            tokio::spawn(async move { self.try_acquire(request).await })
+                .await
+                .map_err(|source| {
+                    ProviderStoreError::caused_by(
+                        ProviderStoreErrorKind::Unavailable,
+                        "await probe scheduling lease",
+                        source,
+                    )
+                })?
+        })
+    }
+
+    fn is_account_paused(&self, account: &ProviderAccountId) -> bool {
+        self.pauses.contains(account.as_str())
+    }
+
     fn load_state<'a>(
         &'a self,
         client_api_key_id: &'a ClientApiKeyId,

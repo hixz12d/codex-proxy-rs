@@ -80,32 +80,8 @@
     "connectionTest": {
       "duration": "响应耗时",
       "title": "测试连接",
-      "description": "验证账号凭据、身份绑定与上游模型端点是否可用",
-      "model": "测试模型",
-      "refreshModels": "刷新上游模型",
-      "loadingModels": "加载模型中",
-      "modelPlaceholder": "选择上游模型",
       "noModels": "上游没有返回模型",
-      "completedAt": "完成时间",
-      "events": {
-        "title": "事件轨迹",
-        "request": "准备测试请求",
-        "response": "接收响应内容",
-        "completed": "响应完成"
-      },
-      "diagnostics": "原始诊断",
-      "retry": "重新测试",
-      "start": "开始测试",
       "errors": {
-        "invalidRequest": "测试请求不合法",
-        "unsupported": "当前 Provider 不支持连接测试",
-        "credentials": "账号凭据无效",
-        "policyRejected": "测试请求被网关策略拒绝",
-        "modelNotFound": "测试模型不存在",
-        "accountUnavailable": "指定账号当前不可用于连接测试",
-        "capacityUnavailable": "指定账号当前没有可用容量",
-        "infrastructureUnavailable": "Provider 本地基础设施暂不可用",
-        "rateLimited": "上游请求过于频繁",
         "notSent": "请求未能发往上游",
         "proxyInvalid": "账号代理配置无效",
         "proxyUnreachable": "无法连接账号代理，请在「代理管理」中测试该代理",
@@ -113,35 +89,8 @@
         "checkProxy": "请求未能发往上游，可在「代理管理」中测试账号代理",
         "googleCredentials": "Google 未接受此账号的登录凭据（401）",
         "googleAccessDenied": "Google 拒绝此账号访问 Antigravity（403）",
-        "googleVerification": "请登录 Google 完成账号验证后再测试（403）",
-        "upstreamUnavailable": "上游服务暂不可用",
-        "timeout": "上游请求超时",
-        "canceled": "测试请求已取消",
-        "internal": "网关内部错误",
-        "unknown": "未分类错误",
-        "failed": "测试连接失败",
-        "modelRequired": "未选择模型",
-        "browserUnsupported": "当前浏览器不支持连接测试",
-        "invalidResponse": "测试响应解析失败",
-        "disconnected": "测试连接已断开"
-      },
-      "stages": {
-        "gateway": "网关校验",
-        "provider": "请求发送前失败",
-        "upstream": "上游响应"
-      },
-      "failed": "测试失败",
-      "testing": "正在测试",
-      "runningDescription": "正在向所选模型发送请求并接收流式响应",
-      "successTitle": "连接正常",
-      "completedDescription": "请求已完成，可在下方查看模型、耗时和事件轨迹",
-      "readyTitle": "准备测试",
-      "readyDescription": "选择模型后，点击“开始测试”发送真实请求",
-      "starting": "开始测试 {value}",
-      "emptyResponse": "上游已完成，没有返回文本内容",
-      "testCompleted": "测试完成",
-      "modelsRefreshed": "已刷新 {count} 个上游模型",
-      "noModelsAvailable": "没有可测试模型"
+        "googleVerification": "请登录 Google 完成账号验证后再测试（403）"
+      }
     },
     "credentials": {
       "accountName": "账号名称",
@@ -647,19 +596,26 @@
         "passed": "通过",
         "passedAfterRetry": "追问后通过",
         "failed": "不及格",
-        "error": "没测成"
+        "error": "没测成",
+        "overloaded": "持续过载"
       },
       "actions": {
         "none": "无",
         "disabled": "已停用",
-        "breakerHeld": "熔断未停"
+        "breakerHeld": "熔断未停",
+        "paused": "已暂停接单",
+        "held": "受保护未暂停",
+        "kept": "继续暂停",
+        "resumed": "已解除过载暂停"
       },
       "attemptVerdicts": {
         "pass": "算对",
         "fail": "算错",
         "unclear": "没答清",
-        "error": "出错"
-      }
+        "error": "出错",
+        "overloaded": "过载"
+      },
+      "currentPause": "过载暂停 · 复测 {count}/2"
     },
     "page": {
       "description": "维护账号池，查看可用性、配额与使用状态",

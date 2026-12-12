@@ -28,7 +28,11 @@ const options = computed(() => [
         },
       ]
     : []),
-  ...(props.random ? [{ label: '随机代理', value: 'random', description: '每个账号从测试通过的 IPv4 代理中随机选一个' }] : []),
+  ...(props.random
+    ? [
+        { label: '随机代理', value: 'random', description: '每个账号从测试通过的 IPv4 代理中随机选一个' },
+      ]
+    : []),
   ...(props.preserve && props.accountId && props.endpoint && !proxies.value.some(proxy => proxy.id === props.currentProxyId)
     ? [
         { label: props.endpoint, value: currentSelection.value },

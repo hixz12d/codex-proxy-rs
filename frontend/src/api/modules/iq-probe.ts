@@ -36,10 +36,12 @@ export interface IqProbeSettingsView {
 export type IqProbeKind = 'scheduled' | 'recheck'
 export type IqProbeOutcome = 'passed' | 'passed_after_retry' | 'failed' | 'error'
 export type IqProbeAction = 'none' | 'disabled' | 'breaker_held'
+export type IqProbePauseAction = 'paused' | 'held' | 'kept' | 'resumed'
 export type IqProbeQuestionVerdict = IqProbeOutcome
 export type IqProbeAttemptVerdict = 'pass' | 'fail' | 'unclear' | 'error'
 
 export interface IqProbeAttempt {
+  overloaded?: boolean
   answer: string
   verdict: IqProbeAttemptVerdict
   error: string | null
@@ -47,6 +49,7 @@ export interface IqProbeAttempt {
 }
 
 export interface IqProbeQuestionResult {
+  overloaded?: boolean
   prompt: string
   model: string
   reasoningEffort: string | null
@@ -62,7 +65,11 @@ export interface IqProbeRound {
   finishedAt: string
   outcome: IqProbeOutcome
   action: IqProbeAction
-  detail: { questions: IqProbeQuestionResult[] }
+  detail: {
+    questions: IqProbeQuestionResult[]
+    pauseAction?: IqProbePauseAction
+    recoveryPasses?: 0 | 1 | 2
+  }
 }
 
 interface IqProbeSettingsUpdateParam {
@@ -70,8 +77,14 @@ interface IqProbeSettingsUpdateParam {
   revision: number
 }
 
+export interface IqProbePausedAccount {
+  accountId: string
+  recoveryPasses: 0 | 1
+}
+
 interface IqProbeRoundsResponse {
   items: IqProbeRound[]
+  pausedAccounts?: IqProbePausedAccount[]
 }
 
 export function getIqProbeSettings(options: RequestOptions = {}) {

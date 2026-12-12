@@ -191,6 +191,11 @@ pub enum ProviderLeaseRequest {
 }
 
 pub trait ProviderLeasePort: Send + Sync {
+    /// 仅供业务调度读取，不参与探测、刷新或在途租约续期
+    fn is_account_paused(&self, _account: &ProviderAccountId) -> bool {
+        false
+    }
+
     /// 按目标容量池读取在途数，最近调度时间仍跨池共享
     fn load_state<'a>(
         &'a self,
@@ -205,6 +210,17 @@ pub trait ProviderLeasePort: Send + Sync {
         request: ProviderLeaseRequest,
     ) -> BoxFuture<'_, Result<ProviderLeaseAcquisition, ProviderStoreError>>;
 
+    /// 远程租约实现可在检测被取消后继续接收申请回执，回收迟到的占位
+    fn try_acquire_probe(
+        self: std::sync::Arc<Self>,
+        request: ProviderLeaseRequest,
+    ) -> BoxFuture<'static, Result<ProviderLeaseAcquisition, ProviderStoreError>>
+    where
+        Self: 'static,
+    {
+        Box::pin(async move { self.try_acquire(request).await })
+    }
+
     /// 读取指定账号普通池的在途请求数；只用于容量熔断的峰值证据，
     /// 支持租约信号的存储实现覆盖，否则视为不可观测（空映射）
     fn account_in_flight<'a>(
@@ -213,6 +229,20 @@ pub trait ProviderLeasePort: Send + Sync {
     ) -> BoxFuture<'a, Result<BTreeMap<ProviderAccountId, u32>, ProviderStoreError>> {
         let _ = account_ids;
         Box::pin(async move { Ok(BTreeMap::new()) })
+    }
+}
+
+impl dyn ProviderLeasePort {
+    /// 检测等待期间修改设置会主动取消旧任务
+    pub async fn try_acquire_for_selection(
+        self: &std::sync::Arc<Self>,
+        request: ProviderLeaseRequest,
+        iq_probe: bool,
+    ) -> Result<ProviderLeaseAcquisition, ProviderStoreError> {
+        if !iq_probe {
+            return self.try_acquire(request).await;
+        }
+        self.clone().try_acquire_probe(request).await
     }
 }
 

@@ -203,6 +203,71 @@ impl RedisCredentialCooldownRepository {
         Ok(written == 1)
     }
 
+    /// 暂停保护要覆盖整个授权范围，不能只看检测题目的型号。
+    /// 单模型冷却没有反向索引，仅在新增暂停前扫描一次，调用方限制总等待时间。
+    pub(crate) async fn without_scoped_cooldowns(
+        &self,
+        accounts: Vec<(String, i64)>,
+    ) -> StoreResult<std::collections::BTreeSet<String>> {
+        let mut eligible = BTreeMap::new();
+        for (id, revision) in accounts {
+            let fingerprint = resource_fingerprint("credential cooldown", &id)?;
+            eligible.insert(fingerprint, (id, revision));
+        }
+        let prefix = format!("{}:account:", self.namespace);
+        let pattern = format!("{prefix}*:cooldown:*");
+        let mut connection = self.connection.clone();
+        let mut cursor = 0_u64;
+        while !eligible.is_empty() {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(512)
+                .query_async(&mut connection)
+                .await
+                .map_err(|source| redis_unavailable("list model cooldowns", source))?;
+            for key in &keys {
+                let Some((fingerprint, _)) = key
+                    .strip_prefix(&prefix)
+                    .and_then(|suffix| suffix.split_once(":cooldown:"))
+                else {
+                    continue;
+                };
+                let Some((_, expected)) = eligible.get(fingerprint) else {
+                    continue;
+                };
+                // 常规读取脚本会清理过期键，这里只读，沿用相同的版本和期限解码
+                let fields: (Option<String>, Option<String>) = redis::cmd("HMGET")
+                    .arg(key)
+                    .arg("revision")
+                    .arg("until_ms")
+                    .query_async(&mut connection)
+                    .await
+                    .map_err(|source| redis_unavailable("read model cooldown", source))?;
+                match fields {
+                    (Some(revision), Some(until)) => {
+                        if let Some((revision, until)) =
+                            parse_scoped_cooldown((1, revision, until))?
+                            && i64::try_from(revision.get()).ok() == Some(*expected)
+                            && until > Utc::now()
+                        {
+                            eligible.remove(fingerprint);
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return Err(invalid("incomplete model cooldown")),
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(eligible.into_values().map(|(id, _)| id).collect())
+    }
+
     async fn read_scoped_key(&self, key: String) -> StoreResult<Option<(Revision, DateTime<Utc>)>> {
         let result = Script::new(READ_SCOPED)
             .key(key)
