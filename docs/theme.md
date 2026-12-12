@@ -52,7 +52,7 @@ Vue 组件通过 CSS Variables 和 Tailwind CSS 4 使用主题，无需 Ant Desi
 
 ## 语言与字体
 
-应用使用 Vue I18n Composition API，语言标识为 `en`、`zh-Hans`、`zh-Hant`。资源按领域存放在 `frontend/src/i18n/locales/`，使用 `领域.功能.用途` 的语义 key，例如 `accounts.connectionTest.description`，三种语言保持相同 key 和具名参数
+应用使用 Vue I18n Composition API，语言标识为 `en`、`zh-Hans`、`zh-Hant`。资源按领域存放在 `frontend/src/i18n/locales/`，使用 `领域.功能.用途` 的语义 key，例如 `accounts.connectionTest.title`，三种语言保持相同 key 和具名参数
 
 优先使用浏览器本地保存的有效语言，其他情况使用简体中文
 

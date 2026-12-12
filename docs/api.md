@@ -3108,14 +3108,15 @@ HTTP 拒绝使用原始上游状态码；SSE 或 WS 流内失败只使用错误�
 ### 降智检测（fork）
 
 后台任务按设置定时用固定题目考每个状态正常的上游账号，按关键词判定回答；一轮不及格后复测，复测仍不及格则停用该账号。
-设置与结果存在 fork 自有表 `fork_iq_probe_settings`、`fork_iq_probe_schedule`、`fork_iq_probe_rounds`，不属于运行设置的 `configRevision`。
+同一题持续过载时暂停该号接新业务请求，暂停中单独复测，连续两轮整轮通过才解除，见[过载暂停与恢复](#过载暂停与恢复)。
+设置、排期、暂停与结果存在 fork 自有表 `fork_iq_probe_settings`、`fork_iq_probe_schedule`、`fork_iq_probe_state`、`fork_iq_probe_rounds`，不属于运行设置的 `configRevision`。
 三个接口都要求管理员登录，使用管理接口响应信封，字段为 camelCase，时间为 RFC 3339 字符串
 
 | 方法 | 路由 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/admin/iq-probe/settings` | 返回 `{ settings, revision, status }`；还没保存过时返回默认设置，`revision` 为 `0` |
 | `POST` | `/api/admin/iq-probe/settings/update` | 请求体 `{ settings, revision }`，返回同上 |
-| `GET` | `/api/admin/iq-probe/rounds?accountIds=a,b,c` | 返回 `{ items }`，每个账号最近 24 轮，同一账号内新的在前 |
+| `GET` | `/api/admin/iq-probe/rounds?accountIds=a,b,c` | 返回 `{ items, pausedAccounts }`，`items` 为每个账号最近 24 轮，同一账号内新的在前 |
 
 `settings` 字段（请求体不接受未知字段，校验失败返回 `400`）：
 
@@ -3124,8 +3125,8 @@ HTTP 拒绝使用原始上游状态码；SSE 或 WS 流内失败只使用错误�
 | `enabled` | `false` | 总开关；从关闭变为开启时清空排期，按账号 ID 升序重新错开 |
 | `intervalMinutes` | `10` | 1～1,440，每个账号以上一轮开测时间为准的测试间隔 |
 | `staggerMinutes` | `2` | 0～60，相邻账号首次开测相隔的分钟数 |
-| `recheckDelayMinutes` | `2` | 1～60，一轮不及格后到复测的分钟数 |
-| `breakerThreshold` | `3` | 1～100，最近 120 分钟自动停号数达到该值时只标记不停号 |
+| `recheckDelayMinutes` | `2` | 1～60，一轮不及格、持续过载或暂停恢复中到下一次复测的分钟数；暂停中持续过载时依次延长为 2、4、8 倍 |
+| `breakerThreshold` | `3` | 1～100，最近 120 分钟自动停号数达到该值时只标记不停号；同时是过载暂停账号数上限，两者分开计数 |
 | `questions` | 两道默认题 | 1～10 道，按顺序提问 |
 
 题目形状为 `{ prompt, model, reasoningEffort, passKeywords, failKeywords, maxAttempts }`：`prompt` 去两端空白后 1～2,000 字；
@@ -3140,6 +3141,8 @@ HTTP 拒绝使用原始上游状态码；SSE 或 WS 流内失败只使用错误�
 `autoDisabledInWindow` 是窗口内自动停号数，达到 `breakerThreshold` 时 `breakerActive` 为 `true`
 
 `accountIds` 逗号分隔，去除空白、空项和重复项后须为 1～200 个，否则返回 `400`；不存在或没有结果的账号不返回条目。
+`pausedAccounts` 与 `items` 读自同一快照，列出查询范围内当前处于过载暂停的账号 `{ accountId, recoveryPasses }`，
+`recoveryPasses` 为已连续整轮通过的恢复轮数（`0` 或 `1`），没有历史结果也返回；不在其中的账号未暂停。
 `items` 每项为：
 
 | 字段 | 说明 |
@@ -3148,12 +3151,26 @@ HTTP 拒绝使用原始上游状态码；SSE 或 WS 流内失败只使用错误�
 | `accountId` | 账号 ID |
 | `kind` | `scheduled` 定时，`recheck` 复测 |
 | `startedAt`、`finishedAt` | 开测与结束时间 |
-| `outcome` | `passed` 通过，`passed_after_retry` 重问后通过，`failed` 不及格，`error` 没测成（超时、限流、上游 5xx 等，不算不及格） |
+| `outcome` | `passed` 通过，`passed_after_retry` 重问后通过，`failed` 不及格，`error` 没测成（超时、限流、上游 5xx、同题持续过载等，不算不及格） |
 | `action` | `none` 无处置，`disabled` 已停用账号，`breaker_held` 熔断中未停号 |
-| `detail.questions[]` | 每题的 `prompt`、`model`、`reasoningEffort`、`verdict`（取值同 `outcome`）与 `attempts[]` |
+| `detail.questions[]` | 每题的 `prompt`、`model`、`reasoningEffort`、`verdict`（取值同 `outcome`）、`overloaded` 与 `attempts[]`；`overloaded` 为 `true` 表示该题连续三次过载、本轮在此中止，此时 `verdict` 为 `error` |
+| `detail.pauseAction` | 本轮结束时的过载暂停处置，与暂停无关的轮次缺失：`paused` 已暂停，`held` 持续过载但受保护条件拦下未暂停，`kept` 恢复轮结束仍暂停，`resumed` 两轮通过已解除。只记录当时处置，当前状态以 `pausedAccounts` 为准 |
+| `detail.recoveryPasses` | 本轮结束后的连续整轮通过数，`0`～`2`，`2` 表示已解除；`held` 和与暂停无关的轮次缺失 |
 
-`attempts[]` 每项为 `{ answer, verdict, error, elapsedMs }`：`answer` 最多 2,000 字符；`verdict` 为 `pass`、`fail`、`unclear` 或 `error`；
-`error` 是没拿到回答时的原因摘要，否则为 `null`。结果保留 7 天，不进入业务备份
+`attempts[]` 每项为 `{ overloaded, answer, verdict, error, elapsedMs }`：`overloaded` 表示本次是上游明确过载；`answer` 最多 2,000 字符；
+`verdict` 为 `pass`、`fail`、`unclear` 或 `error`；`error` 是没拿到回答时的原因摘要，否则为 `null`。
+旧记录缺少的 `overloaded` 按 `false` 读取。结果保留 7 天，不进入业务备份
+
+#### 过载暂停与恢复
+
+明确过载指上游错误码或类型为 `server_is_overloaded`、`overloaded_error`；两者都缺失且状态码不是 `429` 时，
+完整消息为 `Our servers are currently overloaded. Please try again later.` 也算。本地并发满、一般限流、超时、其他 5xx 和回答正文都不算
+
+- **补试**：同一账号、同一题过载后约 1 秒补试，仍过载再等约 3 秒补试，最多额外两次。过载不消耗 `maxAttempts`，已有答错保留；拿到回答即结束连计并按原规则判题，不同题、不同轮不拼凑
+- **暂停**：同题连续三次过载即结束本轮，不发剩余题，不算答错也不停用账号。满足保护条件时暂停该号接新业务请求，已开始的请求继续，启用开关不变，降智检测仍能命中它；不满足时记 `held`，按复测间隔再测
+- **保护条件**：当前暂停数低于 `breakerThreshold`，不占用 120 分钟自动停号计数；不分组范围和该号所在的每个启用分组内，都还有同 Provider、同认证方式与套餐、状态正常、未暂停、模型目录相同、无冷却且能覆盖其可用模型的替代号，即不移除范围内最后一个可用号。无法确认时不暂停，多号同时触发时逐个复核
+- **恢复**：暂停中的账号单独安排恢复复测，不再开定时轮；首轮在暂停后一个 `recheckDelayMinutes` 开始，之后每隔一个复测间隔再测。全部题目通过（含重问后通过）才算一轮，第一轮记 1/2 仍暂停，第二轮连续通过记 2/2 解除并回到定时检测。中途持续过载、不及格或没测成都归零；恢复轮不及格仍按原复测规则停号，满并发未发出不算一轮
+- **范围**：解除只撤销本次过载暂停，不清除停用、冷却、限流等其他限制；暂停期间管理员停用或删除账号时，迟到的检测结果作废，不会重新启用账号。关闭检测不发题也不解除暂停，重新开启后接续恢复；账号删除时暂停一并清除
 
 ### Windows 客户端下载
 
