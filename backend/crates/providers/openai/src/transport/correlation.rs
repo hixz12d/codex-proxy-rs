@@ -1,4 +1,8 @@
-//! 按 Client Key 稳定映射出站会话标识，后台请求和 Live 使用账号安装身份
+//! 按账号安装身份稳定映射出站会话标识，缺少安装身份时才回退到 Client Key
+//!
+//! fork 定制：原版优先按 Client Key 映射，换号后两个账号会收到相同的会话与缓存标识。
+//! Sub2API 全部流量共用一个 Client Key，上游据此关联多个账号并提高吊销率，
+//! 因此 fork 恢复按账号隔离，宁可换号后缓存失效也不跨账号复用标识
 
 use gateway_core::policy::ClientApiKeyId;
 use gateway_protocol::openai::CodexGuardianRole;
@@ -9,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::request::serialize_ascii_turn_metadata;
 use crate::automatic_context::{locate_contexts, rewrite_git_context};
 
-/// 模型会话按 Client Key 隔离；无调用方的后台请求及固定账号的 Live 沿用安装身份
+/// fork 让出站标识跟随账号安装身份；保留 ClientKey 分支与原版结构一致，便于合并原版
 #[derive(Clone, Copy)]
 pub(super) enum CorrelationScope<'a> {
     ClientKey(&'a ClientApiKeyId),
@@ -21,9 +25,10 @@ impl<'a> CorrelationScope<'a> {
         client_api_key_id: Option<&'a ClientApiKeyId>,
         installation_id: Option<&'a str>,
     ) -> Option<Self> {
-        client_api_key_id
-            .map(Self::ClientKey)
-            .or_else(|| installation_id.map(Self::AccountInstallation))
+        // 安装身份按账号派生，换号即换标识，避免上游把同一对话关联到多个账号
+        installation_id
+            .map(Self::AccountInstallation)
+            .or_else(|| client_api_key_id.map(Self::ClientKey))
     }
 }
 
@@ -55,7 +60,7 @@ const ID_HEADERS: &[&str] = &[
 
 pub(super) fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
     let mut digest = Sha256::new();
-    // 会话与缓存跟随调用方，换号只改变认证和安装身份；后台请求保留账号域
+    // fork 下有安装身份时一律走账号域；Client Key 域仅在缺少安装身份时兜底
     match scope {
         CorrelationScope::ClientKey(key) => {
             digest.update(b"codex-client-key-correlation-v1\0");
