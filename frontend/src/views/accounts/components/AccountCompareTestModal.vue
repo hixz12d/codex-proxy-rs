@@ -6,7 +6,7 @@ import { ZButton, ZDialog, ZInput, ZScrollbar, ZSelect, ZTag, ZTextarea } from '
 import { ChevronDown, Play, RotateCcw, Square } from '@lucide/vue'
 import { toRef, useId } from 'vue'
 import { COMPARE_TEST_MAX_ACCOUNTS, reasoningLabel, useAccountCompareTest } from '../composables/useAccountCompareTest'
-import { CONNECTION_TEST_INPUT_MAX_LENGTH, CONNECTION_TEST_REASONING_OPTIONS } from '../composables/useAccountConnectionTest'
+import { CONNECTION_TEST_INPUT_MAX_LENGTH, CONNECTION_TEST_REASONING_OPTIONS } from '../utils/connectionTest'
 import AccountIdentityCell from './AccountIdentityCell.vue'
 
 const props = defineProps<{

@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import { notification } from '@/plugins/notification'
 import { API_BASE_URL } from '../../constants'
 import { ApiError } from '../../request'
@@ -31,9 +32,8 @@ interface AccountConnectionTestEventMeta {
 export type AccountConnectionTestEvent = AccountConnectionTestEventMeta & (
   | { type: 'test_start', text?: string, model?: string }
   | { type: 'request', payload?: AccountConnectionTestRequestPayload }
-  | { type: 'status', text?: string }
   | { type: 'content', text?: string }
-  | { type: 'test_complete', success: boolean, error?: string }
+  | { type: 'test_complete', success: true }
   | {
     type: 'error'
     source?: AccountConnectionTestFailureSource
@@ -55,7 +55,6 @@ export type AccountConnectionTestFailureEvent = Extract<AccountConnectionTestEve
 const CONNECTION_TEST_EVENT_TYPES = new Set<string>([
   'test_start',
   'request',
-  'status',
   'content',
   'test_complete',
   'error',
@@ -83,7 +82,7 @@ export async function streamAccountConnectionTests(
   if (!response.ok)
     throw await connectionTestResponseError(response)
   if (!response.body)
-    throw new ApiError('当前浏览器不支持流式响应', response.status, undefined, requestIdOf(response), 'http')
+    throw new ApiError(t('accounts.connectionTest.errors.browserUnsupported'), response.status, undefined, requestIdOf(response), 'http')
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
@@ -130,12 +129,14 @@ function parseConnectionTestBlock(block: string): AccountConnectionTestEvent | n
     value = JSON.parse(data)
   }
   catch {
-    throw new ApiError('测试响应解析失败', 200, undefined, undefined, 'http')
+    throw new ApiError(t('accounts.connectionTest.errors.invalidResponse'), 200, undefined, undefined, 'http')
   }
   if (!value || typeof value !== 'object' || !('type' in value) || typeof value.type !== 'string')
-    throw new ApiError('测试响应解析失败', 200, undefined, undefined, 'http')
+    throw new ApiError(t('accounts.connectionTest.errors.invalidResponse'), 200, undefined, undefined, 'http')
   if (!CONNECTION_TEST_EVENT_TYPES.has(value.type))
     return null
+  if (value.type === 'test_complete' && (!('success' in value) || value.success !== true))
+    throw new ApiError(t('accounts.connectionTest.errors.invalidResponse'), 200, undefined, undefined, 'http')
   return value as AccountConnectionTestEvent
 }
 

@@ -4,6 +4,7 @@
 //! Sub2API 全部流量共用一个 Client Key，上游据此关联多个账号并提高吊销率，
 //! 因此 fork 恢复按账号隔离，宁可换号后缓存失效也不跨账号复用标识
 
+use bytes::Bytes;
 use gateway_core::policy::ClientApiKeyId;
 use gateway_protocol::openai::CodexGuardianRole;
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -40,6 +41,7 @@ const ID_FIELDS: &[&str] = &[
     "context_window_id",
     "parent_thread_id",
     "guardian_classifier_source_thread_id",
+    "prediction_source_thread_id",
     "forked_from_thread_id",
     "conversation_id",
     "x-codex-window-id",
@@ -60,7 +62,6 @@ const ID_HEADERS: &[&str] = &[
 
 pub(super) fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
     let mut digest = Sha256::new();
-    // fork 下有安装身份时一律走账号域；Client Key 域仅在缺少安装身份时兜底
     match scope {
         CorrelationScope::ClientKey(key) => {
             digest.update(b"codex-client-key-correlation-v1\0");
@@ -93,8 +94,10 @@ pub(super) fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
 
 fn scoped_field_id(scope: CorrelationScope<'_>, field: &str, original: &str) -> String {
     // context_window_id 是独立标识，仅官方复合窗口字段引用 thread_id
-    if matches!(field, "window_id" | "x-codex-window-id" | "codexWindowId")
-        && let Some((thread_id, number)) = original.split_once(':')
+    if matches!(
+        field,
+        "window_id" | "x-codex-window-id" | "codexWindowId" | "windowId"
+    ) && let Some((thread_id, number)) = original.split_once(':')
         && uuid::Uuid::parse_str(thread_id).is_ok()
         && number
             .parse::<u64>()
@@ -130,9 +133,26 @@ pub(super) fn scope_search_body(
     if original.is_empty() {
         return body;
     }
-    // from_slice 返回的 RawValue 借用原始正文，跨度不包含相邻键或分隔符
+    replace_body_id(&body, raw, &original, scope)
+}
+
+pub(crate) fn scope_file_thread(
+    body: &Bytes,
+    raw: &serde_json::value::RawValue,
+    original: &str,
+    key: &ClientApiKeyId,
+) -> Bytes {
+    replace_body_id(body, raw.get(), original, CorrelationScope::ClientKey(key))
+}
+
+fn replace_body_id(body: &[u8], raw: &str, original: &str, scope: CorrelationScope<'_>) -> Bytes {
+    let replacement = format!("\"{}\"", scoped_id(scope, original));
+    replace_body_fragment(body, raw, &replacement)
+}
+
+// raw 必须借用自 body，按位置替换，避免误改内容相同的其他字段
+pub(crate) fn replace_body_fragment(body: &[u8], raw: &str, replacement: &str) -> Bytes {
     let offset = raw.as_ptr() as usize - body.as_ptr() as usize;
-    let replacement = format!("\"{}\"", scoped_id(scope, &original));
     let mut scoped = Vec::with_capacity(body.len() - raw.len() + replacement.len());
     scoped.extend_from_slice(&body[..offset]);
     scoped.extend_from_slice(replacement.as_bytes());
@@ -155,6 +175,14 @@ fn map_fields(
         }
     }
     changed
+}
+
+pub(crate) fn scope_mcp_metadata(meta: &mut Map<String, Value>, key: &ClientApiKeyId) {
+    let scope = CorrelationScope::ClientKey(key);
+    map_fields(meta, scope, &["threadId", "sessionId", "windowId"]);
+    if let Some(turn) = meta.get_mut("x-codex-turn-metadata") {
+        scope_metadata(turn, scope);
+    }
 }
 
 fn scope_metadata(value: &mut Value, scope: CorrelationScope<'_>) {
@@ -245,6 +273,7 @@ pub(super) fn scope_request(
     body: &mut Value,
     headers: &mut HeaderMap,
     scope: Option<CorrelationScope<'_>>,
+    omit_session_ids: bool,
     guardian: Option<CodexGuardianRole>,
 ) {
     scope_headers(headers, scope);
@@ -254,10 +283,8 @@ pub(super) fn scope_request(
     if let Some(object) = body.as_object_mut() {
         map_fields(object, scope, ID_FIELDS);
         // 官方 Guardian 的复合缓存键引用父线程；自定义键仍作为一个整体隔离
-        if let Some(cache) = object
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
+        if let Some(cache) =
+            gateway_protocol::request::prompt_cache_key(object).filter(|v| !v.is_empty())
         {
             let mapped = guardian
                 .and_then(|role| {
@@ -293,7 +320,14 @@ pub(super) fn scope_request(
         }
         let _ = rewrite_git_context(text, 1024 * 1024, |value| {
             Ok(value.as_object_mut().map_or(0, |object| {
-                map_fields(object, scope, &["sessionId", "threadId"])
+                if omit_session_ids {
+                    let before = object.len();
+                    object.remove("sessionId");
+                    object.remove("threadId");
+                    before - object.len()
+                } else {
+                    map_fields(object, scope, &["sessionId", "threadId"])
+                }
             }))
         });
     }

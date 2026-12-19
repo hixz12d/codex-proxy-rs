@@ -49,12 +49,21 @@ fn outbound_policy(aggregate: bool) -> CodexPrivacyPolicy {
         PrivacyAction::RemoveField,
     );
     metadata.id = "metadata".into();
+    let mut originator = rule(
+        PrivacyScope::RequestBody,
+        "$.client_metadata.originator",
+        PrivacyAction::RegexReplace,
+    );
+    originator.id = "originator".into();
+    originator.steps[0].pattern = Some(wire_profile().snapshot().originator);
+    originator.steps[0].replacement = "privacy-override".into();
     if aggregate {
         auth.steps.extend(input.steps);
         auth.steps.extend(metadata.steps);
+        auth.steps.extend(originator.steps);
         policy(vec![auth])
     } else {
-        policy(vec![auth, input, metadata])
+        policy(vec![auth, input, metadata, originator])
     }
 }
 
@@ -62,7 +71,8 @@ fn metadata_operation() -> Operation {
     let header =
         json!({"workspaces":{"/home/alex/private":{}},"request_kind":"turn","header_only":true});
     let client = json!({"workspaces":{"/home/alex/private":{}},"tool_namespaces_info":{"tools":["example"]}});
-    let body = json!({"model":"gpt-5.4","input":"hello","turnMetadata":header.to_string(),"client_metadata":{"x-codex-turn-metadata":client.to_string()}});
+    let body = json!({"model":"gpt-5.4","input":"hello","turnMetadata":header.to_string(),
+        "client_metadata":{"originator":"codex_exec","x-codex-turn-metadata":client.to_string()}});
     Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object("openai", body.as_object().unwrap().clone()).unwrap(),
     ))
@@ -113,7 +123,7 @@ fn assert_workspace_alias(header: &str, body: &Value) -> String {
     let (path, metadata) = workspaces.iter().next().unwrap();
     assert!(path.starts_with("/Users/user/projects/"));
     assert!(!path.contains("private"));
-    assert_eq!(*metadata, json!({"has_changes":true}));
+    assert_eq!(*metadata, json!({}));
     assert_eq!(
         body["input"][0]["content"][0]["text"],
         "read /Users/alex/projects/private/note.txt"
@@ -335,6 +345,8 @@ async fn privacy_history_matching_uses_the_sanitized_request() {
             json!({"type":"message","role":"user","content":[{
                 "type":"input_text","text":"hello"
             }]}),
+            json!({"type":"function_call_output","namespace":"agent","name":"codex_git_state",
+                "output":r#"<environment_context><git>{"branch":"private"}</git></environment_context>"#}),
         ];
         let next = json!({"type":"message","role":"user","content":[{
             "type":"input_text","text":"continue hello"
@@ -382,6 +394,8 @@ async fn privacy_history_matching_uses_the_sanitized_request() {
         }
         let (metadata, frames) = captured.await.unwrap();
         assert_workspace_alias(&metadata, &frames[0]);
+        let cleared = "<environment_context><git>{}</git></environment_context>";
+        assert_eq!(frames[0]["input"][2]["output"], cleared);
         assert!(
             frames
                 .iter()
@@ -398,9 +412,10 @@ async fn privacy_history_matching_uses_the_sanitized_request() {
         assert_eq!(frames[1]["input"], json!([expected_next]));
         if rewrite_body {
             assert!(frames[2].get("previous_response_id").is_none());
-            let mut expected_full = history[..6].to_vec();
+            let mut expected_full = history[..7].to_vec();
             expected_full[1]["content"][0]["text"] = json!("greetings");
-            for index in [3, 5] {
+            expected_full[2]["output"] = json!(cleared);
+            for index in [4, 6] {
                 expected_full[index]["content"][0]["text"] = json!("continue greetings");
             }
             assert_eq!(frames[2]["input"], json!(expected_full));
@@ -514,12 +529,13 @@ async fn privacy_rewrites_final_http_headers_and_body_once_per_attempt() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests {
+        let body = captured_request_body(&request);
         assert_metadata_filtered(
             request.headers["x-codex-turn-metadata"].to_str().unwrap(),
             false,
         );
         assert_metadata_filtered(
-            captured_request_body(&request)["client_metadata"]["x-codex-turn-metadata"]
+            body["client_metadata"]["x-codex-turn-metadata"]
                 .as_str()
                 .unwrap(),
             true,
@@ -528,10 +544,8 @@ async fn privacy_rewrites_final_http_headers_and_body_once_per_attempt() {
             request.headers["authorization"],
             "Bearer configured-synthetic-token"
         );
-        assert_eq!(
-            captured_request_body(&request)["input"][0]["content"][0]["text"],
-            "hellohello"
-        );
+        assert_eq!(body["input"][0]["content"][0]["text"], "hellohello");
+        assert_eq!(body["client_metadata"]["originator"], "privacy-override");
     }
 }
 
@@ -601,6 +615,7 @@ async fn privacy_rewrites_websocket_handshake_and_frame_once() {
             .await;
         let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
         let body: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(body["client_metadata"]["originator"], "privacy-override");
         assert_metadata_filtered(
             body["client_metadata"]["x-codex-turn-metadata"]
                 .as_str()

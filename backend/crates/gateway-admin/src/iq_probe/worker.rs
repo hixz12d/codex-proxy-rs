@@ -37,7 +37,9 @@ use crate::model::iq_probe::{
 };
 use crate::model::{AdminError, MutationActor, MutationContext, PageSize, Revision};
 use crate::ports::iq_probe::{IqProbeCommit, IqProbeProtection, IqProbeSettlement, IqProbeStore};
-use crate::ports::store::{AccountGroupStore, AccountRuntimeStore, AccountStore};
+use crate::ports::store::{
+    AccountGroupStore, AccountListContext, AccountRuntimeStore, AccountStore,
+};
 use crate::use_case::accounts::AccountsService;
 
 /// 周期只负责排期和发起考试，考试本身在后台执行，不受周期长短限制
@@ -293,7 +295,13 @@ impl RoundRunner {
             let result = self
                 .deps
                 .store
-                .list_accounts(query, runtime.clone())
+                .list_accounts(
+                    query,
+                    AccountListContext {
+                        runtime: runtime.clone(),
+                        plan_sort: None,
+                    },
+                )
                 .await
                 .ok()?;
             if revision.is_some_and(|previous| previous != result.config_revision) {

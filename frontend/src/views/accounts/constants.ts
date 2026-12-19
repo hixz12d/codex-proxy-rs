@@ -4,6 +4,7 @@ import { computed } from 'vue'
 import { quotaLimitLabel } from '@/components/account-usage-window/presenter'
 import { t } from '@/i18n'
 import { formatProviderLabel } from '@/providers/catalog'
+import { actionColumn } from '@/utils/table'
 
 export interface AccountQuotaWindowEntry {
   key: string
@@ -48,6 +49,14 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
       : null),
   },
   {
+    key: 'outboundProxy',
+    label: t('accounts.fields.proxy'),
+    kind: 'custom',
+    size: 'xs',
+    align: 'center',
+    defaultHidden: true,
+  },
+  {
     key: 'status',
     label: t('common.fields.status'),
     kind: 'status',
@@ -80,6 +89,7 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     label: t('accounts.fields.accountGrouping'),
     kind: 'status',
     size: 'sm',
+    sortable: true,
   },
   {
     key: 'lastUsedAt',
@@ -99,10 +109,7 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     emptyText: '',
   },
   {
-    key: 'actions',
-    label: t('common.fields.actions'),
-    kind: 'actions',
-    size: 'lg',
+    ...actionColumn(3),
     hideable: false,
   },
 ])))

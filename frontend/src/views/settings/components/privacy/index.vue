@@ -73,7 +73,7 @@ function remove(rule: PrivacyRule) {
 </script>
 
 <template>
-  <ZCard id="privacy-policy" :title="t('settings.privacy.privacyPolicy')" :description="t('settings.privacy.description')">
+  <ZCard id="privacy-policy" :header="t('settings.privacy.privacyPolicy')" :description="t('settings.privacy.description')">
     <template #actions>
       <ZSwitch v-model="model.enabled" :aria-label="t('settings.privacy.enableRequestRules')" :active-text="t('common.values.on')" :inactive-text="t('common.values.off')" inline-prompt :width="56" :disabled="disabled" />
     </template>
@@ -118,9 +118,10 @@ function remove(rule: PrivacyRule) {
                 </ZIconButton>
               </template>
               <div class="max-w-72 space-y-2 p-3 text-z-sm text-z-text-secondary">
-                <p class="m-0">
+                <p>
                   {{ t('settings.privacy.skipHelp') }}
-                </p><p class="m-0">
+                </p>
+                <p>
                   {{ t('settings.privacy.overrideHelp') }}
                 </p>
               </div>

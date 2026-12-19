@@ -713,35 +713,23 @@ async fn captured_http_compaction(provider_name: &str) -> CapturedClientContext 
 }
 
 #[tokio::test]
-async fn openai_http_should_preserve_compaction_trigger_as_generate() {
-    let captured = captured_http_compaction("openai").await;
-
-    assert_eq!(
-        (captured.operation_kind, captured.input),
-        (
+async fn http_forwards_compaction_triggers_to_the_provider_as_generate() {
+    for provider in ["openai", "xai"] {
+        let captured = captured_http_compaction(provider).await;
+        assert_eq!(
+            captured.operation_kind,
             OperationKind::Generate,
+            "{provider}"
+        );
+        assert_eq!(
+            captured.input,
             Some(json!([
                 {"type": "message", "role": "user", "content": "history"},
                 {"type": "compaction_trigger"}
             ])),
-        )
-    );
-}
-
-#[tokio::test]
-async fn xai_http_should_leave_compaction_trigger_for_the_xai_provider_adapter() {
-    let captured = captured_http_compaction("xai").await;
-
-    assert_eq!(
-        (captured.operation_kind, captured.input),
-        (
-            OperationKind::Generate,
-            Some(json!([
-                {"type": "message", "role": "user", "content": "history"},
-                {"type": "compaction_trigger"}
-            ])),
-        )
-    );
+            "{provider}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -767,11 +755,12 @@ async fn request_context_should_resolve_forwarded_precedence_and_peer_fallback()
             operation_kind: OperationKind::Generate,
             input: Some(json!("hello")),
             client_metadata: None,
-            // 客户端 User-Agent 仅用于本地展示
+            // 本地展示去除首尾空白，Provider 仍能取得原始字节
             protocol_context: Some(json!({"opaque_request_headers": [
                 ["cf-connecting-ip", STANDARD.encode(b"198.51.100.1")],
                 ["x-real-ip", STANDARD.encode(b"198.51.100.2")],
-                ["x-forwarded-for", STANDARD.encode(b"10.0.0.2, 203.0.113.3")]
+                ["x-forwarded-for", STANDARD.encode(b"10.0.0.2, 203.0.113.3")],
+                ["user-agent", STANDARD.encode(b" Codex-CLI/1.0 ")]
             ]})),
             prompt_cache_key: None,
             previous_response_id: None,
@@ -809,6 +798,7 @@ async fn opaque_client_headers_should_not_change_local_client_observation() {
         captured.protocol_context,
         Some(json!({
             "opaque_request_headers": [
+                ["user-agent", STANDARD.encode(b"pi/synthetic")],
                 ["x-stainless-runtime", STANDARD.encode(b"node")],
                 ["origin", STANDARD.encode(b"https://synthetic.invalid")]
             ]
@@ -947,10 +937,10 @@ async fn streaming_encodes_first_frame_before_commit_and_http_delivery() {
     let trace = Arc::new(Trace::default());
     let session = FakeSession::streaming(
         Arc::clone(&trace),
-        vec![NextStep::Event(delivery(
-            started(),
-            CommitRequirement::CommitBeforeDelivery,
-        ))],
+        vec![
+            NextStep::Event(delivery(started(), CommitRequirement::CommitBeforeDelivery)),
+            NextStep::FinalizeCancelled,
+        ],
     );
 
     let response = execute_session(Box::new(session), true).await;
@@ -959,7 +949,16 @@ async fn streaming_encodes_first_frame_before_commit_and_http_delivery() {
     assert_eq!(trace.client_statuses(), vec![200]);
     assert_eq!(trace.snapshot(), vec!["next_event", "commit"]);
     assert!(!trace.is_cancelled());
-    std::mem::forget(response);
+
+    // 首帧已提交，HTTP 还未轮询正文就断开，仍由正文负责取消并且只终结一次
+    drop(response);
+    assert!(trace.is_cancelled());
+    tokio::task::yield_now().await;
+    assert_eq!(trace.detached_finalizations(), 1);
+    assert_eq!(
+        trace.snapshot(),
+        vec!["next_event", "commit", "cancel_finalize"]
+    );
 }
 
 #[tokio::test]
@@ -1643,7 +1642,6 @@ async fn streaming_response_should_append_ordinary_headers_and_skip_unrepresenta
         response.headers().get(CONTENT_TYPE),
         Some(&HeaderValue::from_static("text/event-stream"))
     );
-    std::mem::forget(response);
 }
 
 #[tokio::test]

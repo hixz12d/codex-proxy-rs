@@ -678,7 +678,7 @@ async fn upstream_adapter_preserves_plugin_rewrites_without_changing_admitted_af
 }
 
 #[tokio::test]
-async fn upstream_adapter_child_cannot_migrate_a_strict_session() {
+async fn upstream_adapter_child_rebinds_a_strict_session_when_the_owner_is_disabled() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
     let server = MockServer::start().await;
@@ -708,16 +708,27 @@ async fn upstream_adapter_child_cannot_migrate_a_strict_session() {
         .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), false)
         .await
         .unwrap();
-    let error = provider
-        .execute(
-            request("child"),
-            affinity_adapter_context("req_child", false, "key_a", None, None),
-        )
-        .await
-        .err()
-        .expect("strict child cannot replace the session owner");
-    assert!(error.retry_is_prohibited());
-    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    for (thread, id) in [("child", "req_child"), ("root", "req_root_again")] {
+        let stream = provider
+            .clone()
+            .execute(
+                request(thread),
+                affinity_adapter_context(id, false, "key_a", None, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_subagent_b"
+        );
+        // 旧号恢复后，根线程也应沿用子线程提交的新绑定
+        if thread == "child" {
+            store
+                .set_enabled(&ProviderAccountId::new("acct_subagent_a").unwrap(), true)
+                .await
+                .unwrap();
+        }
+    }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -1191,7 +1202,7 @@ async fn guardian_reservation_survives_upstream_adapters_and_metadata_precedence
                 recent_requests: 0,
                 last_started_at: None,
                 quota_reset_at: None,
-                daily_used_percent: None,
+                shift_usage: None,
                 quota_reset_windows: None,
                 quota_remaining_rank: None,
                 cooldown: None,

@@ -1,6 +1,6 @@
 import type { ProtectionDraft } from '../components/error-protection/policy'
 import type { rotationOptions } from '../constants'
-import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, PromptRewriteRule, ProviderRequestProfiles, ResetWindowWeights, SmartSchedulingConfig } from '@/api'
+import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, OverloadWaitAction, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
 import { cloneDeep, isEqual } from 'es-toolkit'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { detectRequestLocation, getSettings, updateSettings } from '@/api'
@@ -27,12 +27,12 @@ export function useSettingsForm() {
   const error = shallowRef('')
   const mappings = ref<Array<{ requestedModel: string, upstreamModel: string }>>([])
   const smartSchedulingDefaults = shallowRef<SmartSchedulingConfig>()
-  const quotaResetWindowWeightsDefaults = shallowRef<ResetWindowWeights>()
+  const quotaResetWindowWeightsDefaults = shallowRef<QuotaResetConfig>()
   const form = reactive({
     configRevision: 0,
     antigravityBackgroundRefresh: true,
     smartScheduling: undefined as SmartSchedulingConfig | undefined,
-    quotaResetWindowWeights: undefined as ResetWindowWeights | undefined,
+    quotaResetWindowWeights: undefined as QuotaResetConfig | undefined,
     providerRequestProfiles: {} as ProviderRequestProfiles,
     codexPrivacyPolicy: { enabled: false, onError: 'skip_rule', rules: [] } as CodexPrivacyPolicy,
     openaiWebsocketPool: {
@@ -61,6 +61,7 @@ export function useSettingsForm() {
     openaiGuardianReservedConcurrency: null as number | null,
     accountAffinity: '' as AccountAffinity | '',
     maxAccountRotations: null as number | null,
+    maxSameAccountRetries: null as number | null,
     sessionAffinityTtlHours: null as number | null,
     maxWaitingPerKey: null as number | null,
     maxWaitingPerAccount: null as number | null,
@@ -68,6 +69,8 @@ export function useSettingsForm() {
     accountQueueTimeoutSeconds: null as number | null,
     switchAccountOnQueueFailure: false,
     maxRetryAfterSeconds: null as number | null,
+    overloadWaitAction: 'switch_account' as OverloadWaitAction,
+    overloadRetryDelaysSeconds: [] as string[],
     responsesMaxDecompressedBodyMiB: null as number | null,
 
     rotationStrategy: '' as RotationStrategy | '',
@@ -111,7 +114,7 @@ export function useSettingsForm() {
     mappings.value = initial.mappings
   }
 
-  function numericModel(key: 'resetCreditMaxWeeklyRemainingPercent' | 'resetCreditLeadMinutes' | 'refreshMarginSeconds' | 'refreshConcurrency' | 'maxConcurrentPerAccount' | 'openaiGuardianReservedConcurrency' | 'maxAccountRotations' | 'sessionAffinityTtlHours' | 'maxWaitingPerKey' | 'maxWaitingPerAccount' | 'keyQueueTimeoutSeconds' | 'accountQueueTimeoutSeconds' | 'maxRetryAfterSeconds' | 'responsesMaxDecompressedBodyMiB' | 'usageRetentionDays') {
+  function numericModel(key: 'resetCreditMaxWeeklyRemainingPercent' | 'resetCreditLeadMinutes' | 'refreshMarginSeconds' | 'refreshConcurrency' | 'maxConcurrentPerAccount' | 'openaiGuardianReservedConcurrency' | 'maxAccountRotations' | 'maxSameAccountRetries' | 'sessionAffinityTtlHours' | 'maxWaitingPerKey' | 'maxWaitingPerAccount' | 'keyQueueTimeoutSeconds' | 'accountQueueTimeoutSeconds' | 'maxRetryAfterSeconds' | 'responsesMaxDecompressedBodyMiB' | 'usageRetentionDays') {
     return computed({
       get: () => (form[key] === null
         ? ''
@@ -134,6 +137,7 @@ export function useSettingsForm() {
   const maxConcurrentPerAccountValue = numericModel('maxConcurrentPerAccount')
   const openaiGuardianReservedConcurrencyValue = numericModel('openaiGuardianReservedConcurrency')
   const maxAccountRotationsValue = numericModel('maxAccountRotations')
+  const maxSameAccountRetriesValue = numericModel('maxSameAccountRetries')
   const sessionAffinityTtlHoursValue = numericModel('sessionAffinityTtlHours')
   const maxWaitingPerKeyValue = numericModel('maxWaitingPerKey')
   const maxWaitingPerAccountValue = numericModel('maxWaitingPerAccount')
@@ -163,6 +167,7 @@ export function useSettingsForm() {
     form.openaiGuardianReservedConcurrency = data.openaiGuardianReservedConcurrency
     form.accountAffinity = data.accountAffinity
     form.maxAccountRotations = data.maxAccountRotations
+    form.maxSameAccountRetries = data.maxSameAccountRetries
     form.sessionAffinityTtlHours = data.sessionAffinityTtlHours
     form.maxWaitingPerKey = data.maxWaitingPerKey
     form.maxWaitingPerAccount = data.maxWaitingPerAccount
@@ -170,6 +175,8 @@ export function useSettingsForm() {
     form.accountQueueTimeoutSeconds = data.accountQueueTimeoutSeconds
     form.switchAccountOnQueueFailure = data.switchAccountOnQueueFailure
     form.maxRetryAfterSeconds = data.maxRetryAfterSeconds
+    form.overloadWaitAction = data.overloadWaitAction
+    form.overloadRetryDelaysSeconds = data.overloadRetryDelaysSeconds.map(String)
     form.responsesMaxDecompressedBodyMiB = data.responsesMaxDecompressedBodyBytes / MIB
 
     form.smartScheduling = { ...data.smartScheduling }
@@ -275,7 +282,7 @@ export function useSettingsForm() {
     const savedSettings = saved.value
     if (saving.value || loading.value || detectingLocation.value || !savedSettings)
       return
-    const { refreshMarginSeconds, refreshConcurrency, maxConcurrentPerAccount, openaiGuardianReservedConcurrency, accountAffinity, maxAccountRotations, sessionAffinityTtlHours, rotationStrategy, maxWaitingPerKey, maxWaitingPerAccount, keyQueueTimeoutSeconds, accountQueueTimeoutSeconds, maxRetryAfterSeconds, responsesMaxDecompressedBodyMiB } = form
+    const { refreshMarginSeconds, refreshConcurrency, maxConcurrentPerAccount, openaiGuardianReservedConcurrency, accountAffinity, maxAccountRotations, maxSameAccountRetries, sessionAffinityTtlHours, rotationStrategy, maxWaitingPerKey, maxWaitingPerAccount, keyQueueTimeoutSeconds, accountQueueTimeoutSeconds, maxRetryAfterSeconds, responsesMaxDecompressedBodyMiB } = form
     const { resetCreditMaxWeeklyRemainingPercent, resetCreditLeadMinutes, usageRetentionDays } = form
     // 关闭时保留已保存的自定义值，未完成的草稿不阻止停止覆盖。
     const requestLocation = form.requestLocationEnabled
@@ -325,6 +332,7 @@ export function useSettingsForm() {
         openaiGuardianReservedConcurrency: openaiGuardianReservedConcurrency!,
         accountAffinity: accountAffinity as AccountAffinity,
         maxAccountRotations: maxAccountRotations!,
+        maxSameAccountRetries: maxSameAccountRetries!,
         sessionAffinityTtlHours: sessionAffinityTtlHours!,
         maxWaitingPerKey: maxWaitingPerKey!,
         maxWaitingPerAccount: maxWaitingPerAccount!,
@@ -332,6 +340,8 @@ export function useSettingsForm() {
         accountQueueTimeoutSeconds: accountQueueTimeoutSeconds!,
         switchAccountOnQueueFailure: form.switchAccountOnQueueFailure,
         maxRetryAfterSeconds: maxRetryAfterSeconds!,
+        overloadWaitAction: form.overloadWaitAction,
+        overloadRetryDelaysSeconds: form.overloadRetryDelaysSeconds.map(Number),
         responsesMaxDecompressedBodyBytes: responsesMaxDecompressedBodyMiB! * MIB,
         rotationStrategy: rotationStrategy as RotationStrategy,
         smartScheduling: { ...smartScheduling },
@@ -391,6 +401,7 @@ export function useSettingsForm() {
     maxConcurrentPerAccountValue,
     openaiGuardianReservedConcurrencyValue,
     maxAccountRotationsValue,
+    maxSameAccountRetriesValue,
     sessionAffinityTtlHoursValue,
     maxWaitingPerKeyValue,
     maxWaitingPerAccountValue,

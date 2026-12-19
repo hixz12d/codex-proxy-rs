@@ -1,15 +1,22 @@
 <script setup lang="ts">
-import type { ProxyBatchInput } from '../../utils/batch'
+import type { ProxyBatchInput } from './batchInput'
 
 import { ZForm, ZFormItem, ZIconButton, ZInput, ZPopover, ZSelect, ZTextarea } from '@codex-proxy/ui'
 import { CircleHelp } from '@lucide/vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { MAX_BATCH_CREATE, proxyProtocolOptions } from '../../utils/batch'
+import { MAX_BATCH_CREATE } from './batchInput'
 
 const props = defineProps<{ rows: ProxyBatchInput[], error: string, disabled: boolean }>()
 
 const { t } = useI18n({ useScope: 'global' })
+
+const proxyProtocolOptions = [
+  { label: 'HTTP', value: 'http' },
+  { label: 'HTTPS', value: 'https' },
+  { label: 'SOCKS5', value: 'socks5' },
+  { label: 'SOCKS5H', value: 'socks5h' },
+]
 
 const text = defineModel<string>({ required: true })
 const prefix = defineModel<string>('prefix', { required: true })
@@ -28,24 +35,24 @@ const invalid = computed(() => props.rows.filter(row => row.error))
             </ZIconButton>
           </template>
           <div class="max-w-80 space-y-3 p-3 text-z-sm text-z-text-secondary">
-            <p class="m-0">
+            <p>
               {{ t('proxies.batchCreate.supportedFormats') }}
             </p>
             <div class="space-y-1 font-mono text-z-xs break-all text-z-text">
-              <p class="m-0">
+              <p>
                 host:port
               </p>
-              <p class="m-0">
+              <p>
                 {{ t('proxies.batchCreate.hostPortUsernamePassword') }}
               </p>
-              <p class="m-0">
+              <p>
                 {{ t('proxies.batchCreate.httpUsernamePasswordHostPort') }}
               </p>
             </div>
-            <p class="m-0">
+            <p>
               {{ t('proxies.batchCreate.protocolHelp') }}
             </p>
-            <p class="m-0">
+            <p>
               {{ t('proxies.batchCreate.ipv6Help') }} <code>[::1]:8080</code>
             </p>
           </div>

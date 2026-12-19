@@ -7,6 +7,7 @@ import { useEventListener, useResizeObserver, useTimeoutFn } from '@vueuse/core'
 import { computed, onUpdated, shallowRef, useTemplateRef } from 'vue'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import { t } from '@/i18n'
+import { actionColumnWidth } from '@/utils/table'
 import { DAY, duration, hm, intervalLabel, mod, occurrences } from './intervals'
 
 defineOptions({ inheritAttrs: false })
@@ -28,7 +29,7 @@ const coverageColors = [
 ]
 const accountWidth = 176
 const timelineMinWidth = 620
-const operationsWidth = 64
+const operationsWidth = actionColumnWidth(1)
 const columns = defineTableColumns<ScheduleRow>([
   {
     key: 'account',
@@ -48,7 +49,7 @@ const columns = defineTableColumns<ScheduleRow>([
     key: 'operations',
     label: t('accounts.schedule.operations'),
     kind: 'actions',
-    align: 'center',
+    align: 'left',
     width: operationsWidth,
     emptyText: '',
   },
@@ -314,7 +315,7 @@ function shiftLabel(s: Occurrence) {
       <div class="relative h-16.25 min-w-0 touch-pan-y" :class="drag?.account === row.id && drag.moved ? 'cursor-grabbing' : 'cursor-crosshair'" :data-account="row.id" @pointerdown="down($event, row.id, row.shifts)" @pointermove="move" @pointerup="finish" @lostpointercapture.self="drag = undefined" @pointercancel="drag = undefined">
         <span
           v-for="tick in innerTicks" :key="tick" aria-hidden="true"
-          class="pointer-events-none absolute inset-y-0 w-px bg-z-border-secondary opacity-50"
+          class="pointer-events-none absolute top-1/2 size-1 -translate-1/2 rounded-full bg-z-border-secondary"
           :style="{ left: `${percent(tick)}%` }"
         />
         <div v-if="!rulesByAccount.get(row.id)?.length && preview?.rule.account !== row.id && pendingShift?.account !== row.id" class="pointer-events-none absolute inset-0 z-1 flex items-center justify-center gap-2 text-z-xs text-z-text-secondary">

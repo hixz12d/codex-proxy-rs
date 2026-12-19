@@ -12,7 +12,7 @@ import {
   CONNECTION_TEST_REASONING_OPTIONS,
   connectionTestFailureText,
   connectionTestReasoningEffort,
-} from './useAccountConnectionTest'
+} from '../utils/connectionTest'
 
 export type CompareCardStatus = 'pending' | 'running' | 'success' | 'error' | 'stopped'
 
@@ -84,7 +84,7 @@ function truncateToBytes(text: string, maxBytes: number) {
 }
 
 export function reasoningLabel(value: string) {
-  return CONNECTION_TEST_REASONING_OPTIONS.find(option => option.value === value)?.label ?? '默认'
+  return CONNECTION_TEST_REASONING_OPTIONS.value.find(option => option.value === value)?.label ?? '默认'
 }
 
 export function useAccountCompareTest(options: {
@@ -218,9 +218,7 @@ export function useAccountCompareTest(options: {
       return
     }
     if (event.type === 'test_complete') {
-      if (event.success)
-        finishCard(card, 'success', run)
-      else failCard(card, run, '测试连接失败', { error: event.error ?? null })
+      finishCard(card, 'success', run)
       return
     }
     if (event.type === 'error') {

@@ -403,7 +403,6 @@ pub struct ProviderBillingInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageCalculatedBillingFact {
     pub breakdown: Option<CalculatedBillingBreakdown>,
-    pub bucket_start: DateTime<Utc>,
     pub provider_kind: String,
     pub upstream_model_id: String,
     pub service_tier: Option<String>,
@@ -819,9 +818,69 @@ pub struct DashboardAccountUsage {
     pub models: Vec<AccountModelUsage>,
 }
 
+/// Dashboard 读取账号的最小持久事实，不含身份资料或代理位置
+pub struct DashboardAccount {
+    pub id: String,
+    pub credential_revision: super::Revision,
+    pub facts: gateway_core::account::AccountStatusFacts,
+    pub concurrency_limit: Option<gateway_core::account::AccountConcurrencyLimit>,
+    pub quota_version: Option<gateway_core::account::QuotaObservationVersion>,
+}
+
+/// Dashboard 的状态分布和并发容量取自同一批账号观测
+#[derive(Default)]
+pub struct DashboardAccountPool {
+    pub metrics: AccountPoolMetrics,
+    pub slots: DashboardRuntimeSlots,
+}
+
+impl DashboardAccountPool {
+    pub fn observe(
+        &mut self,
+        account: DashboardAccount,
+        runtime: &super::accounts::AccountRuntimeSnapshot,
+        now: std::time::SystemTime,
+    ) {
+        use gateway_core::account::AccountStatus;
+        let status =
+            runtime.display_status(&account.id, account.credential_revision, account.facts, now);
+        self.metrics.total += 1;
+        match status.projection.status {
+            AccountStatus::Normal => self.metrics.normal += 1,
+            AccountStatus::QuotaPaused => self.metrics.quota_paused += 1,
+            AccountStatus::QuotaExhausted => self.metrics.quota_exhausted += 1,
+            AccountStatus::RateLimited => self.metrics.rate_limited += 1,
+            AccountStatus::Disabled => self.metrics.disabled += 1,
+            AccountStatus::Error => self.metrics.error += 1,
+        }
+        if !status.available {
+            return;
+        }
+        let slots = &mut self.slots;
+        slots.available_accounts += 1;
+        if let Some(limit) = account.concurrency_limit {
+            slots.overridden_slots = slots
+                .overridden_slots
+                .saturating_add(u64::from(limit.get()));
+        } else {
+            slots.inherited_accounts += 1;
+            slots.inherited_versions.extend(account.quota_version);
+        }
+        slots.used_slots =
+            slots
+                .used_slots
+                .zip(runtime.in_flight.as_ref())
+                .map(|(used, counts)| {
+                    used.saturating_add(counts.get(&account.id).copied().unwrap_or(0))
+                });
+    }
+}
+
 /// Dashboard 当前账号池的可重建运行时槽位事实
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardRuntimeSlots {
+    /// 整号可用数，包含仅部分模型受限的账号
+    pub available_accounts: u64,
     /// 仅未设置本地覆盖的账号可能继承有效互联观测
     pub inherited_versions: Vec<gateway_core::account::QuotaObservationVersion>,
     /// 继承运行参数默认并发上限的可调度账号数
@@ -830,6 +889,19 @@ pub struct DashboardRuntimeSlots {
     pub overridden_slots: u64,
     /// Redis 可用时的实时 in-flight 槽位总数；不可用时为 `None`
     pub used_slots: Option<u64>,
+}
+
+impl Default for DashboardRuntimeSlots {
+    fn default() -> Self {
+        Self {
+            available_accounts: 0,
+            inherited_accounts: 0,
+            inherited_versions: Vec::new(),
+            overridden_slots: 0,
+            // 空池占用为零，有可用账号但缺少租约观测时才未知
+            used_slots: Some(0),
+        }
+    }
 }
 
 /// 仪表盘卡片脚注展示的全历史累计
@@ -850,7 +922,7 @@ pub struct DashboardObservation {
     pub totals: DashboardTotals,
     pub yesterday: RequestMetrics,
     pub provider_accounts: AccountPoolMetrics,
-    pub runtime_slots: Option<DashboardRuntimeSlots>,
+    pub runtime_slots: DashboardRuntimeSlots,
     pub trend: Vec<RequestMetricPoint>,
     pub account_usage: Vec<DashboardAccountUsage>,
     pub recent_requests: Vec<UsageListRecord>,
@@ -952,6 +1024,9 @@ pub struct UsageListRecord {
     pub upstream_response_ms: Option<u64>,
     pub upstream_api_overhead_ms: Option<f64>,
     pub upstream_engine_ms: Option<f64>,
+    pub upstream_model_ttft_ms: Option<f64>,
+    pub upstream_model_generation_ms: Option<f64>,
+    pub upstream_pre_visible_inference_ms: Option<f64>,
     pub latency_ms: Option<u64>,
     pub admission_decision_ms: Option<u64>,
     pub account_selection_wait_ms: Option<u64>,
@@ -1061,6 +1136,9 @@ pub struct UsageRecord {
     pub upstream_response_ms: Option<u64>,
     pub upstream_api_overhead_ms: Option<f64>,
     pub upstream_engine_ms: Option<f64>,
+    pub upstream_model_ttft_ms: Option<f64>,
+    pub upstream_model_generation_ms: Option<f64>,
+    pub upstream_pre_visible_inference_ms: Option<f64>,
     pub latency_ms: Option<u64>,
     pub admission_decision_ms: Option<u64>,
     pub account_selection_wait_ms: Option<u64>,
@@ -1132,8 +1210,83 @@ pub struct UsageAttempt {
 pub struct UsageDetail {
     pub trace: Option<serde_json::Value>,
     pub related_requests: Vec<serde_json::Value>,
+    pub replay: Option<ReplayEvidence>,
     pub request: UsageRecord,
     pub attempts: Vec<UsageAttempt>,
+}
+
+/// 续接失败及已找到的重放证据，详情只投影比较结果
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayEvidence {
+    pub failure: ReplaySample,
+    pub reason: Option<String>,
+    pub recovery: Option<ReplaySample>,
+    pub before: Option<ReplaySample>,
+    pub first: Option<ReplaySample>,
+    pub next: Option<ReplaySample>,
+    pub comparison: ReplayComparison,
+}
+
+/// Provider 只返回可公开的比较结论，未采集或无法核实时两项分别为空
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplayComparison {
+    pub cache_key_equal: Option<bool>,
+    pub history: Option<ReplayHistory>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayHistory {
+    Equal,
+    Instructions,
+    Tools,
+    Message,
+    ToolResult,
+    Input,
+}
+
+/// 单条逻辑请求的用量及最终尝试的出站摘要
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplaySample {
+    pub id: String,
+    pub outcome: String,
+    pub account: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub sent_attempt: Option<ReplayAttempt>,
+}
+
+/// 比较只读取已确认发送的最终尝试，Provider 按自己的阶段名提取证据
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayAttempt {
+    pub provider_kind: gateway_core::routing::ProviderKind,
+    index: u32,
+    trace: serde_json::Value,
+}
+
+impl ReplayAttempt {
+    #[must_use]
+    pub fn new(
+        provider_kind: gateway_core::routing::ProviderKind,
+        index: u32,
+        trace: serde_json::Value,
+    ) -> Self {
+        Self {
+            provider_kind,
+            index,
+            trace,
+        }
+    }
+
+    /// 同次尝试有多个同阶段事件时，无法确定哪条对应实际发送
+    #[must_use]
+    pub fn unique_event(&self, stage: &str) -> Option<&serde_json::Value> {
+        let mut events = self.trace["events"]
+            .as_array()?
+            .iter()
+            .filter(|event| event["attemptIndex"] == self.index && event["stage"] == stage);
+        let data = events.next()?.get("data")?;
+        events.next().is_none().then_some(data)
+    }
 }
 
 /// 一个 Provider 的聚合用量
@@ -1414,6 +1567,31 @@ pub struct DashboardWireProfile {
     pub attributes: Vec<DashboardWireAttribute>,
     pub verified_at: Option<DateTime<Utc>>,
     pub release: Option<DashboardDesktopRelease>,
+}
+
+impl DashboardWireProfile {
+    /// 入站身份随每次请求变化，仪表盘不展示虚构的版本或上次请求的 UA
+    pub fn passthrough(provider: &str) -> Self {
+        Self {
+            provider: provider.into(),
+            product: String::new(),
+            version: String::new(),
+            build: None,
+            target: DashboardWireTarget {
+                os_type: String::new(),
+                os_version: String::new(),
+                arch: String::new(),
+                terminal: String::new(),
+            },
+            user_agent: String::new(),
+            attributes: vec![DashboardWireAttribute {
+                key: "version_policy".into(),
+                value: "passthrough".into(),
+            }],
+            verified_at: None,
+            release: None,
+        }
+    }
 }
 
 /// Provider 画像的差异字段，以稳定标识传递语义，名称由前端本地化

@@ -15,15 +15,13 @@ import {
   Terminal,
   TriangleAlert,
 } from '@lucide/vue'
-import { storeToRefs } from 'pinia'
-
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { checkSystemRestart } from '@/api'
 import { useRequestState } from '@/composables/useRequestState'
+import { normalizeSystemVersion, useSystemUpdate } from '@/layout/composables/useSystemUpdate'
 import { systemUpdateChannelLabels } from '@/layout/constants/system-update-channels'
 import { notification as ZNotification } from '@/plugins/notification'
-import { normalizeSystemVersion, useSystemUpdateStore } from '@/stores/modules/system-update'
 import { errorMessage } from '@/utils/operation'
 import {
   resolveSystemUpdateLogClasses,
@@ -34,7 +32,6 @@ const { t } = useI18n({ useScope: 'global' })
 
 const open = defineModel<boolean>({ default: false })
 
-const systemUpdateStore = useSystemUpdateStore()
 const {
   version,
   updateInfo,
@@ -56,8 +53,12 @@ const {
   hasCandidateUpdate: hasUpdate,
   canUpdate,
   canRestart,
-} = storeToRefs(systemUpdateStore)
-const { loadSystem, checkUpdates, changeChannel, updateNow, restartNow } = systemUpdateStore
+  loadSystem,
+  checkUpdates,
+  changeChannel,
+  updateNow,
+  restartNow,
+} = useSystemUpdate()
 
 const updateDialog = useTemplateRef<InstanceType<typeof ZDialog>>('updateDialog')
 const updateLogScrollbar = useTemplateRef<InstanceType<typeof ZScrollbar>>('updateLogScrollbar')
@@ -358,7 +359,7 @@ watch(
               <span v-if="lastFailedOperation.targetVersion">{{ t('systemUpdate.targetVersion', { version: lastFailedOperation.targetVersion }) }}</span>
               <span v-if="lastFailedOperation.finishedAt">{{ lastFailedOperation.finishedAtDisplay }}</span>
             </div>
-            <p class="m-0 wrap-anywhere text-z-text-secondary">
+            <p class="wrap-anywhere text-z-text-secondary">
               {{ lastFailedOperation.error || lastFailedOperation.message || t('common.errors.operation') }}
             </p>
           </div>
@@ -463,11 +464,11 @@ watch(
             </ZButton>
           </template>
           <div class="grid w-72 gap-2 p-3 text-z-sm text-z-text-secondary">
-            <p v-for="channel in availableChannels" :key="channel" class="m-0">
+            <p v-for="channel in availableChannels" :key="channel">
               <strong class="font-heavy text-z-text">{{ channelLabels[channel].label }}</strong>
               · {{ channelLabels[channel].description }}
             </p>
-            <p class="m-0 text-z-text-quaternary">
+            <p class="text-z-text-quaternary">
               {{ t('systemUpdate.channels.description') }}
             </p>
           </div>
@@ -490,7 +491,7 @@ watch(
             </ZButton>
           </span>
         </template>
-        <p class="m-0 max-w-64 px-3 py-2 text-z-sm text-z-text-secondary">
+        <p class="max-w-64 px-3 py-2 text-z-sm text-z-text-secondary">
           {{ t('systemUpdate.restart.unsupported') }}
         </p>
       </ZPopover>
